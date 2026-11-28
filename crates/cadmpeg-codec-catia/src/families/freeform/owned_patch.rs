@@ -565,7 +565,8 @@ pub(super) fn append(
             continue;
         };
         if sheets.selection.as_ref().is_some_and(|selected| {
-            selected.source == key.0
+            !selected.all_hidden
+                && selected.source == key.0
                 && !sheet_members.contains_key(&key)
                 && !selected.legacy_bodies.contains(&legacy.body)
         }) {
@@ -599,6 +600,11 @@ pub(super) fn append(
             }
         }
     }
+    let hidden_source = sheets
+        .selection
+        .as_ref()
+        .filter(|selected| selected.all_hidden)
+        .map(|selected| selected.source);
     let outcome = transfer::append_with_wires(
         ir,
         annotations,
@@ -608,6 +614,7 @@ pub(super) fn append(
             body_roots: &sheets.roots,
             selected_face_count,
             selected_wire_count,
+            hidden_source,
         },
         refusal,
         admission,
