@@ -498,6 +498,8 @@ pub(super) struct Stream<'a> {
 pub(super) struct OwnedPatchOutcome {
     pub(super) loss: Option<LossNote>,
     pub(super) complete_exact: bool,
+    pub(super) selection_resolved: bool,
+    pub(super) referenced_tensors: BTreeSet<usize>,
 }
 
 pub(super) fn has_sheet_group_root(data: &[u8], records: &[ConsolidatedRecord]) -> bool {
@@ -529,6 +531,8 @@ pub(super) fn append(
         return Ok(OwnedPatchOutcome {
             loss: None,
             complete_exact: false,
+            selection_resolved: false,
+            referenced_tensors: BTreeSet::new(),
         });
     }
     let sheets = sheet_group::patches(admission.context(), ir, stream, carriers, refusal)?;
@@ -600,6 +604,8 @@ pub(super) fn append(
             }
         }
     }
+    let selection_resolved = sheets.selection.as_ref().is_some_and(|s| !s.all_hidden);
+    let referenced_tensors = sheets.referenced_tensors;
     let hidden_source = sheets
         .selection
         .as_ref()
@@ -622,6 +628,8 @@ pub(super) fn append(
     Ok(OwnedPatchOutcome {
         loss: outcome.loss,
         complete_exact: outcome.complete_exact,
+        selection_resolved,
+        referenced_tensors,
     })
 }
 

@@ -62,6 +62,14 @@ impl LaneRefusals {
         std::mem::take(&mut self.notes)
     }
 
+    /// Append previously collected refusal notes in order.
+    pub(crate) fn extend(
+        &mut self,
+        notes: impl IntoIterator<Item = cadmpeg_ir::report::loss::LossNote>,
+    ) {
+        self.notes.extend(notes);
+    }
+
     /// How many refusals the sink holds.
     ///
     /// The router reads this before and after a route, so it can state how
