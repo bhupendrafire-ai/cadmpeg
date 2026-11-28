@@ -12,6 +12,7 @@ pub(in crate::families::freeform) mod surface_fit;
 mod transfer;
 mod trim_curves;
 mod trimmed_face;
+mod wire_body;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -544,6 +545,8 @@ pub(super) fn append(
         }
     }
     let selected_face_count = sheets.selected_face_count;
+    let selected_wire_count = sheets.selected_wire_count;
+    let wires = sheets.wires;
     let mut patches = sheets.patches;
     let sheet_members = sheets.members;
     let recovered = patches
@@ -596,14 +599,18 @@ pub(super) fn append(
             }
         }
     }
-    let outcome = transfer::append(
+    let outcome = transfer::append_with_wires(
         ir,
         annotations,
-        patches,
+        transfer::TransferInput {
+            patches,
+            wires,
+            body_roots: &sheets.roots,
+            selected_face_count,
+            selected_wire_count,
+        },
         refusal,
         admission,
-        &sheets.roots,
-        selected_face_count,
     )?;
     Ok(OwnedPatchOutcome {
         loss: outcome.loss,
