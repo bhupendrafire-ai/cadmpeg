@@ -13,6 +13,7 @@ use cadmpeg_ir::geometry::analytic::PlaneSurface;
 use cadmpeg_ir::geometry::nurbs::{NurbsCurve, NurbsPoleGrid, NurbsSurface, NurbsSurfaceAxis};
 use cadmpeg_ir::geometry::pcurve::{PcurveGeometry, PcurveNurbs};
 use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
+use cadmpeg_ir::ids::SurfaceId;
 use cadmpeg_ir::math::{Point2, Point3, Vector3};
 use cadmpeg_ir::topology::IncreasingParameterInterval;
 use cadmpeg_ir::units::{FiniteVector, OrthonormalFrame3, UnitVector3};
@@ -33,9 +34,9 @@ use crate::families::standard::records::{
 use crate::wire::bytes::{allocation_reference, AllocationReference, AllocationReferenceEncoding};
 use crate::wire::records::{ConsolidatedFamily, ConsolidatedRecord, SourceExtent};
 
-use super::rolling_ball_patch::fit_edge_with_error;
+use super::rolling_ball_patch::{fit_edge_with_error_seeded, pcurve_seed_knots};
 use super::weighted_plane::lift_plane_pcurve;
-use super::{consolidated_jet_pcurve, ConsolidatedCarrierChart};
+use super::{consolidated_jet_pcurve, ConsolidatedCarrierChart, RevolutionChart};
 
 const PLANE_BOUNDS_TOLERANCE_MM: f64 = 0.05;
 const ZERO_EXTENT_TOLERANCE_MM: f64 = 1.0e-5;
@@ -202,57 +203,8 @@ pub(in crate::families) fn bind_journal_standard_surfaces(
         return Ok(0);
     }
 
-    let a5_by_pos: HashMap<usize, &NurbsSurface> = a5_carriers
-        .iter()
-        .map(|surface| (surface.pos, &surface.geometry))
-        .collect();
-    let b2_planes: HashMap<_, _> = b2_plane_carriers_from_records(data, records)
-        .into_iter()
-        .map(|carrier| (carrier.pos, carrier))
-        .collect();
-    let b2_cylinders: HashMap<_, _> = b2_cylinders_from_records(data, records)
-        .map(|cylinder| (cylinder.pos, cylinder))
-        .collect();
-    let mut b2_cones: HashMap<_, _> = b2_cones_from_records(data, records)
-        .map(|cone| (cone.pos, cone))
-        .collect();
-    for (cone, _) in crate::families::b2::records::owned_cone_charts(data, records) {
-        b2_cones.entry(cone.pos).or_insert(cone);
-    }
-    let b2_spheres: HashMap<_, _> = b2_spheres_from_records(data, records)
-        .map(|sphere| (sphere.pos, sphere))
-        .collect();
-    let mut b2_tori: HashMap<_, _> = b2_tori_from_records(data, records)
-        .map(|torus| (torus.pos, torus))
-        .collect();
-    for (torus, _) in crate::families::b2::records::owned_torus_charts(data, records) {
-        b2_tori.entry(torus.pos).or_insert(torus);
-    }
-    let b2_nurbs_curves: HashMap<_, _> = b2_nurbs_curves_from_records(data, records, refusal)
-        .into_iter()
-        .map(|curve| (curve.pos, curve.geometry))
-        .collect();
-    let b2_offsets: HashMap<_, _> = b2_offset_supports_from_records(data, records)
-        .into_iter()
-        .map(|offset| (offset.pos, offset))
-        .collect();
-    let compact_jets = collect_compact_jets(data, records);
-
-    let resolver = CarrierResolver {
-        data,
-        sources,
-        journal,
-        a5_by_pos: &a5_by_pos,
-        a5_multi_extent_cache: std::cell::RefCell::new(HashMap::new()),
-        b2_planes: &b2_planes,
-        b2_cylinders: &b2_cylinders,
-        b2_cones: &b2_cones,
-        b2_spheres: &b2_spheres,
-        b2_tori: &b2_tori,
-        b2_nurbs_curves: &b2_nurbs_curves,
-        b2_offsets: &b2_offsets,
-        compact_jets: &compact_jets,
-    };
+    let tables = CarrierTables::build(data, sources, records, a5_carriers, refusal);
+    let resolver = tables.resolver(data, sources, journal);
 
     let mut bound = 0usize;
     for surface in &mut ir.geometry.surfaces {
@@ -395,7 +347,211 @@ fn decode_wide_extrap_compact_jet(
     })
 }
 
-struct CarrierResolver<'a> {
+pub(super) struct CarrierTables<'a> {
+    a5_by_pos: HashMap<usize, &'a NurbsSurface>,
+    b2_planes: HashMap<usize, crate::families::b2::records::B2PlaneCarrier>,
+    b2_cylinders: HashMap<usize, crate::families::b2::records::B2Cylinder>,
+    b2_cones: HashMap<usize, crate::families::b2::records::B2Cone>,
+    b2_spheres: HashMap<usize, crate::families::b2::records::B2Sphere>,
+    b2_tori: HashMap<usize, crate::families::b2::records::B2Torus>,
+    b2_nurbs_curves: HashMap<usize, NurbsCurve>,
+    b2_offsets: HashMap<usize, crate::families::b2::records::B2OffsetSupport>,
+    compact_jets: HashMap<usize, crate::wire::records::ConsolidatedPcurve>,
+}
+
+impl<'a> CarrierTables<'a> {
+    pub(super) fn build(
+        data: &'a [u8],
+        _sources: &'a [Vec<SourceExtent>],
+        records: &'a [ConsolidatedRecord],
+        a5_carriers: &'a [FreeformSurface],
+        refusal: &mut crate::nurbs::LaneRefusals,
+    ) -> Self {
+        let a5_by_pos = a5_carriers
+            .iter()
+            .map(|surface| (surface.pos, &surface.geometry))
+            .collect();
+        let b2_planes = b2_plane_carriers_from_records(data, records)
+            .into_iter()
+            .map(|carrier| (carrier.pos, carrier))
+            .collect();
+        let b2_cylinders = b2_cylinders_from_records(data, records)
+            .map(|cylinder| (cylinder.pos, cylinder))
+            .collect();
+        let mut b2_cones: HashMap<_, _> = b2_cones_from_records(data, records)
+            .map(|cone| (cone.pos, cone))
+            .collect();
+        for (cone, _) in crate::families::b2::records::owned_cone_charts(data, records) {
+            b2_cones.entry(cone.pos).or_insert(cone);
+        }
+        let b2_spheres = b2_spheres_from_records(data, records)
+            .map(|sphere| (sphere.pos, sphere))
+            .collect();
+        let mut b2_tori: HashMap<_, _> = b2_tori_from_records(data, records)
+            .map(|torus| (torus.pos, torus))
+            .collect();
+        for (torus, _) in crate::families::b2::records::owned_torus_charts(data, records) {
+            b2_tori.entry(torus.pos).or_insert(torus);
+        }
+        let b2_nurbs_curves = b2_nurbs_curves_from_records(data, records, refusal)
+            .into_iter()
+            .map(|curve| (curve.pos, curve.geometry))
+            .collect();
+        let b2_offsets = b2_offset_supports_from_records(data, records)
+            .into_iter()
+            .map(|offset| (offset.pos, offset))
+            .collect();
+        let compact_jets = collect_compact_jets(data, records);
+        Self {
+            a5_by_pos,
+            b2_planes,
+            b2_cylinders,
+            b2_cones,
+            b2_spheres,
+            b2_tori,
+            b2_nurbs_curves,
+            b2_offsets,
+            compact_jets,
+        }
+    }
+
+    pub(super) fn resolver(
+        &'a self,
+        data: &'a [u8],
+        sources: &'a [Vec<SourceExtent>],
+        journal: &'a AllocationJournal<'a>,
+    ) -> CarrierResolver<'a> {
+        CarrierResolver {
+            data,
+            sources,
+            journal,
+            a5_by_pos: &self.a5_by_pos,
+            a5_multi_extent_cache: std::cell::RefCell::new(HashMap::new()),
+            b2_planes: &self.b2_planes,
+            b2_cylinders: &self.b2_cylinders,
+            b2_cones: &self.b2_cones,
+            b2_spheres: &self.b2_spheres,
+            b2_tori: &self.b2_tori,
+            b2_nurbs_curves: &self.b2_nurbs_curves,
+            b2_offsets: &self.b2_offsets,
+            compact_jets: &self.compact_jets,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct B2RevolutionMap {
+    pub(super) by_pos: HashMap<usize, (NurbsSurface, RevolutionChart)>,
+    pub(super) by_face_surface: HashMap<SurfaceId, RevolutionChart>,
+}
+
+pub(super) fn resolve_b2_revolutions(
+    ir: &CadIr,
+    source: &JournalSurfaceSource<'_>,
+    a5_carriers: &[FreeformSurface],
+    refusal: &mut crate::nurbs::LaneRefusals,
+) -> B2RevolutionMap {
+    let JournalSurfaceSource {
+        data,
+        sources,
+        records,
+        journal,
+    } = *source;
+    if !records
+        .iter()
+        .any(|record| record.family() == ConsolidatedFamily::B && record.class() == 0x2d)
+    {
+        return B2RevolutionMap::default();
+    }
+    let tables = CarrierTables::build(data, sources, records, a5_carriers, refusal);
+    let resolver = tables.resolver(data, sources, journal);
+    let mut by_pos = HashMap::new();
+    for record in records {
+        if record.family() != ConsolidatedFamily::B || record.class() != 0x2d {
+            continue;
+        }
+        let Some(carrier_index) = journal.index(record.source_index(), record.source_range().start)
+        else {
+            continue;
+        };
+        if let Some(decoded) = resolver.decode_revolution(carrier_index, record, refusal, 0) {
+            by_pos.insert(record.byte_offset(), decoded);
+        }
+    }
+    let mut by_face_surface = HashMap::new();
+    let face_carriers = unique_5f_carriers(data, sources, records, journal);
+    if !face_carriers.is_empty() {
+        for surface in &ir.geometry.surfaces {
+            if !matches!(
+                surface.geometry,
+                SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(_))
+            ) {
+                continue;
+            }
+            let Some(tag) = source_carrier_tag(surface.source_object.as_ref()) else {
+                continue;
+            };
+            let Some(Some((face_index, carrier))) = face_carriers.get(&tag) else {
+                continue;
+            };
+            if let Some((_, ConsolidatedCarrierChart::Revolution(chart))) =
+                resolver.resolve_surface_and_chart(*face_index, carrier, refusal, 0)
+            {
+                by_face_surface.insert(surface.id.clone(), chart);
+            }
+        }
+    }
+    B2RevolutionMap {
+        by_pos,
+        by_face_surface,
+    }
+}
+
+pub(super) fn unwrap_surface_alias_record<'a>(
+    data: &[u8],
+    sources: &[Vec<SourceExtent>],
+    journal: &AllocationJournal<'a>,
+    mut carrier_index: usize,
+    mut carrier: &'a ConsolidatedRecord,
+    mut depth: usize,
+) -> Option<(usize, &'a ConsolidatedRecord, usize)> {
+    loop {
+        if depth > MAX_ALIAS_DEPTH {
+            return None;
+        }
+        let inner_ref = match (carrier.family(), carrier.class()) {
+            (ConsolidatedFamily::B, 0x2e) => {
+                let payload = carrier.payload_bytes(data, sources)?;
+                let mut at = usize::from(payload.first() == Some(&0x81));
+                allocation_reference(&payload, &mut at)?
+            }
+            (ConsolidatedFamily::B, 0x37 | 0x3b) => {
+                let payload = carrier.payload_bytes(data, sources)?;
+                if payload.first() != Some(&0x85) {
+                    return None;
+                }
+                let mut at = 1;
+                allocation_reference(&payload, &mut at)?
+            }
+            (ConsolidatedFamily::B, 0x38) => {
+                let payload = carrier.payload_bytes(data, sources)?;
+                if payload.first() != Some(&0x81) {
+                    return None;
+                }
+                let mut at = 1;
+                allocation_reference(&payload, &mut at)?
+            }
+            _ => return Some((carrier_index, carrier, depth)),
+        };
+        let inner = resolve_ref(journal, carrier_index, inner_ref)?;
+        let next_index = journal.index(inner.source_index(), inner.source_range().start)?;
+        carrier = inner;
+        carrier_index = next_index;
+        depth += 1;
+    }
+}
+
+pub(super) struct CarrierResolver<'a> {
     data: &'a [u8],
     sources: &'a [Vec<SourceExtent>],
     journal: &'a AllocationJournal<'a>,
@@ -415,73 +571,58 @@ impl<'a> CarrierResolver<'a> {
     #[inline(never)]
     fn resolve_surface(
         &self,
-        _origin_index: usize,
-        mut carrier: &'a ConsolidatedRecord,
+        origin_index: usize,
+        carrier: &'a ConsolidatedRecord,
         refusal: &mut crate::nurbs::LaneRefusals,
-        mut depth: usize,
+        depth: usize,
     ) -> Option<SolvedSurfaceGeometry> {
-        let mut carrier_index = self
+        self.resolve_surface_and_chart(origin_index, carrier, refusal, depth)
+            .map(|(geom, _)| geom)
+    }
+
+    #[inline(never)]
+    pub(super) fn resolve_surface_and_chart(
+        &self,
+        _origin_index: usize,
+        carrier: &'a ConsolidatedRecord,
+        refusal: &mut crate::nurbs::LaneRefusals,
+        depth: usize,
+    ) -> Option<(SolvedSurfaceGeometry, ConsolidatedCarrierChart<'a>)> {
+        let start_index = self
             .journal
             .index(carrier.source_index(), carrier.source_range().start)?;
-        loop {
-            if depth > MAX_ALIAS_DEPTH {
-                return None;
-            }
-            match (carrier.family(), carrier.class()) {
-                (ConsolidatedFamily::B, 0x2e) => {
-                    let payload = carrier.payload_bytes(self.data, self.sources)?;
-                    let mut at = usize::from(payload.first() == Some(&0x81));
-                    let inner_ref = allocation_reference(&payload, &mut at)?;
-                    carrier = resolve_ref(self.journal, carrier_index, inner_ref)?;
-                    carrier_index = self
-                        .journal
-                        .index(carrier.source_index(), carrier.source_range().start)?;
-                    depth += 1;
-                    continue;
-                }
-                (ConsolidatedFamily::B, 0x37 | 0x3b) => {
-                    let payload = carrier.payload_bytes(self.data, self.sources)?;
-                    if payload.first() != Some(&0x85) {
-                        return None;
-                    }
-                    let mut at = 1;
-                    let inner_ref = allocation_reference(&payload, &mut at)?;
-                    carrier = resolve_ref(self.journal, carrier_index, inner_ref)?;
-                    carrier_index = self
-                        .journal
-                        .index(carrier.source_index(), carrier.source_range().start)?;
-                    depth += 1;
-                    continue;
-                }
-                (ConsolidatedFamily::B, 0x38) => {
-                    let payload = carrier.payload_bytes(self.data, self.sources)?;
-                    if payload.first() != Some(&0x81) {
-                        return None;
-                    }
-                    let mut at = 1;
-                    let inner_ref = allocation_reference(&payload, &mut at)?;
-                    carrier = resolve_ref(self.journal, carrier_index, inner_ref)?;
-                    carrier_index = self
-                        .journal
-                        .index(carrier.source_index(), carrier.source_range().start)?;
-                    depth += 1;
-                    continue;
-                }
-                _ => break,
-            }
-        }
+        let (carrier_index, carrier, depth) = unwrap_surface_alias_record(
+            self.data,
+            self.sources,
+            self.journal,
+            start_index,
+            carrier,
+            depth,
+        )?;
         match (carrier.family(), carrier.class()) {
             (ConsolidatedFamily::A, 0x32) => {
-                decode_rolling_ball_surface(self.data, self.sources, carrier)
-                    .map(SolvedSurfaceGeometry::Nurbs)
+                decode_rolling_ball_surface(self.data, self.sources, carrier).map(|surf| {
+                    (
+                        SolvedSurfaceGeometry::Nurbs(surf),
+                        ConsolidatedCarrierChart::Identity,
+                    )
+                })
             }
             (ConsolidatedFamily::A, 0x34) => {
                 if let Some(surface) = self.a5_by_pos.get(&carrier.byte_offset()) {
-                    return Some(SolvedSurfaceGeometry::Nurbs((*surface).clone()));
+                    return Some((
+                        SolvedSurfaceGeometry::Nurbs((*surface).clone()),
+                        ConsolidatedCarrierChart::Identity,
+                    ));
                 }
                 let pos = carrier.byte_offset();
                 if let Some(cached) = self.a5_multi_extent_cache.borrow().get(&pos) {
-                    return cached.clone().map(SolvedSurfaceGeometry::Nurbs);
+                    return cached.clone().map(|surf| {
+                        (
+                            SolvedSurfaceGeometry::Nurbs(surf),
+                            ConsolidatedCarrierChart::Identity,
+                        )
+                    });
                 }
                 let decoded = crate::families::a5a8::records::a5_surface_from_record_in_sources(
                     self.data,
@@ -496,31 +637,56 @@ impl<'a> CarrierResolver<'a> {
                 self.a5_multi_extent_cache
                     .borrow_mut()
                     .insert(pos, decoded.clone());
-                decoded.map(SolvedSurfaceGeometry::Nurbs)
+                decoded.map(|surf| {
+                    (
+                        SolvedSurfaceGeometry::Nurbs(surf),
+                        ConsolidatedCarrierChart::Identity,
+                    )
+                })
             }
             (ConsolidatedFamily::A, 0x39) => {
-                decode_ruled_guide_surface(self.data, self.sources, carrier)
-                    .map(SolvedSurfaceGeometry::Nurbs)
+                decode_ruled_guide_surface(self.data, self.sources, carrier).map(|surf| {
+                    (
+                        SolvedSurfaceGeometry::Nurbs(surf),
+                        ConsolidatedCarrierChart::Identity,
+                    )
+                })
             }
             (ConsolidatedFamily::B, 0x27) => {
-                decode_b2_plane_in_sources(self.data, self.sources, carrier, self.b2_planes)
-                    .map(SolvedSurfaceGeometry::Plane)
+                decode_b2_plane_in_sources(self.data, self.sources, carrier, self.b2_planes).map(
+                    |plane| {
+                        (
+                            SolvedSurfaceGeometry::Plane(plane),
+                            ConsolidatedCarrierChart::Identity,
+                        )
+                    },
+                )
             }
             (ConsolidatedFamily::B, 0x28) => self
                 .b2_cylinders
                 .get(&carrier.byte_offset())
                 .and_then(|cylinder| match cylinder.surface_geometry() {
-                    SurfaceGeometry::Solved(solved) => Some(solved),
-                    SurfaceGeometry::Procedural { .. } => None,
+                    SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(cyl)) => Some(cyl),
+                    _ => None,
                 })
                 .or_else(|| {
                     let payload = carrier.payload_bytes(self.data, self.sources)?;
-                    decode_axis_mask_cylinder(&payload).map(SolvedSurfaceGeometry::Cylinder)
+                    decode_axis_mask_cylinder(&payload)
+                })
+                .map(|cyl| {
+                    (
+                        SolvedSurfaceGeometry::Cylinder(cyl),
+                        ConsolidatedCarrierChart::Cylinder {
+                            radius: cyl.radius().get(),
+                        },
+                    )
                 }),
             (ConsolidatedFamily::B, 0x29) => {
                 self.b2_cones.get(&carrier.byte_offset()).and_then(|cone| {
                     match b2_cone_geometry(cone) {
-                        SurfaceGeometry::Solved(solved) => Some(solved),
+                        SurfaceGeometry::Solved(solved) => {
+                            Some((solved, ConsolidatedCarrierChart::Cone { cone }))
+                        }
                         SurfaceGeometry::Procedural { .. } => None,
                     }
                 })
@@ -529,45 +695,71 @@ impl<'a> CarrierResolver<'a> {
                 self.b2_spheres
                     .get(&carrier.byte_offset())
                     .and_then(|sphere| match b2_sphere_geometry(sphere) {
-                        SurfaceGeometry::Solved(solved) => Some(solved),
+                        SurfaceGeometry::Solved(solved) => Some((
+                            solved,
+                            ConsolidatedCarrierChart::Sphere {
+                                radius: sphere.radius.get(),
+                            },
+                        )),
                         SurfaceGeometry::Procedural { .. } => None,
                     })
             }
             (ConsolidatedFamily::B, 0x2b) => {
                 self.b2_tori.get(&carrier.byte_offset()).and_then(|torus| {
                     match b2_torus_geometry(torus) {
-                        SurfaceGeometry::Solved(solved) => Some(solved),
+                        SurfaceGeometry::Solved(solved) => {
+                            Some((solved, ConsolidatedCarrierChart::Torus { torus }))
+                        }
                         SurfaceGeometry::Procedural { .. } => None,
                     }
                 })
             }
             (ConsolidatedFamily::B, 0x2c) => self
                 .decode_extrusion(carrier_index, carrier, refusal, depth + 1)
-                .map(SolvedSurfaceGeometry::Nurbs),
+                .map(|surf| {
+                    (
+                        SolvedSurfaceGeometry::Nurbs(surf),
+                        ConsolidatedCarrierChart::Identity,
+                    )
+                }),
             (ConsolidatedFamily::B, 0x2d) => self
                 .decode_revolution(carrier_index, carrier, refusal, depth + 1)
-                .map(SolvedSurfaceGeometry::Nurbs),
+                .map(|(surf, chart)| {
+                    (
+                        SolvedSurfaceGeometry::Nurbs(surf),
+                        ConsolidatedCarrierChart::Revolution(chart),
+                    )
+                }),
             (ConsolidatedFamily::B, 0x30 | 0x31) => {
                 let payload = carrier.payload_bytes(self.data, self.sources)?;
                 if payload.first() == Some(&0x82) {
                     let mut at = 1;
                     if let Some(target_ref) = allocation_reference(&payload, &mut at) {
                         if let Some(target) = resolve_ref(self.journal, carrier_index, target_ref) {
-                            if let Some(solved) =
-                                self.resolve_surface(carrier_index, target, refusal, depth + 1)
-                            {
+                            if let Some(solved) = self.resolve_surface_and_chart(
+                                carrier_index,
+                                target,
+                                refusal,
+                                depth + 1,
+                            ) {
                                 return Some(solved);
                             }
                         }
                     }
                 }
                 self.decode_offset(carrier_index, carrier, refusal, depth + 1)
+                    .map(|geom| (geom, ConsolidatedCarrierChart::Identity))
             }
             (ConsolidatedFamily::B, 0x39) => {
                 let payload = carrier.payload_bytes(self.data, self.sources)?;
                 decode_bitmask_plane(&payload)
                     .or_else(|| decode_uncompressed_axis_mask_plane(&payload))
-                    .map(SolvedSurfaceGeometry::Plane)
+                    .map(|plane| {
+                        (
+                            SolvedSurfaceGeometry::Plane(plane),
+                            ConsolidatedCarrierChart::Identity,
+                        )
+                    })
             }
             _ => None,
         }
@@ -664,7 +856,7 @@ impl<'a> CarrierResolver<'a> {
         carrier: &'a ConsolidatedRecord,
         refusal: &mut crate::nurbs::LaneRefusals,
         depth: usize,
-    ) -> Option<NurbsSurface> {
+    ) -> Option<(NurbsSurface, RevolutionChart)> {
         let payload = carrier.payload_bytes(self.data, self.sources)?;
         let mut at = 0;
         let profile_ref = allocation_reference(&payload, &mut at)?;
@@ -747,16 +939,17 @@ impl<'a> CarrierResolver<'a> {
             refusal,
             depth,
         )?;
-        revolve_nurbs_curve(
+        revolve_nurbs_curve_with_chart(
             &profile,
             origin,
             UnitVector3::from(axis),
             [angle_lo, angle_hi],
+            ang_bounds,
         )
     }
 
     #[inline(never)]
-    fn decode_3d_curve(
+    pub(super) fn decode_3d_curve(
         &self,
         curve_index: usize,
         record: &'a ConsolidatedRecord,
@@ -880,38 +1073,70 @@ impl<'a> CarrierResolver<'a> {
                     decode_u32_bspline_pcurve_payload(&payload)
                         .or_else(|| decode_compact_bspline_pcurve_payload(&payload))?;
                 let support_record = resolve_ref(self.journal, curve_index, support_ref)?;
-                let support_geom =
-                    self.resolve_surface(curve_index, support_record, refusal, depth + 1)?;
+                let (support_geom, support_chart) = self.resolve_surface_and_chart(
+                    curve_index,
+                    support_record,
+                    refusal,
+                    depth + 1,
+                )?;
                 let range = explicit_range.unwrap_or(range);
-                lift_pcurve_to_3d(
+                lift_pcurve_with_chart_to_3d(
                     &PcurveGeometry::Nurbs {
                         nurbs: pcurve_nurbs,
                     },
                     &support_geom,
+                    &support_chart,
                     range,
                     refusal,
                 )
             }
             (ConsolidatedFamily::A | ConsolidatedFamily::B, 0x20) => {
                 if let Some(jet) = self.compact_jets.get(&record.byte_offset()) {
-                    let support_record = self
-                        .journal
-                        .resolve_weighted_distance(curve_index, jet.support_id)?;
-                    let support_geom =
-                        self.resolve_surface(curve_index, support_record, refusal, depth + 1)?;
-                    let pcurve =
-                        consolidated_jet_pcurve(jet, &ConsolidatedCarrierChart::Identity, refusal)?;
+                    let support_record = record
+                        .payload_bytes(self.data, self.sources)
+                        .and_then(|payload| {
+                            let mut at = 0;
+                            allocation_reference(&payload, &mut at)
+                        })
+                        .and_then(|sref| resolve_ref(self.journal, curve_index, sref))
+                        .or_else(|| {
+                            self.journal
+                                .resolve_weighted_distance(curve_index, jet.support_id)
+                        })?;
+                    let (support_geom, support_chart) = self.resolve_surface_and_chart(
+                        curve_index,
+                        support_record,
+                        refusal,
+                        depth + 1,
+                    )?;
+                    let (jet_chart, lift_chart) =
+                        if matches!(support_chart, ConsolidatedCarrierChart::Revolution(_)) {
+                            (&ConsolidatedCarrierChart::Identity, &support_chart)
+                        } else {
+                            (&support_chart, &ConsolidatedCarrierChart::Identity)
+                        };
+                    let pcurve = consolidated_jet_pcurve(jet, jet_chart, refusal)?;
                     let range = explicit_range.unwrap_or(jet.range.endpoints());
-                    lift_pcurve_to_3d(&pcurve, &support_geom, range, refusal)
+                    lift_pcurve_with_chart_to_3d(&pcurve, &support_geom, lift_chart, range, refusal)
                 } else {
                     let payload = record.payload_bytes(self.data, self.sources)?;
                     let (support_ref, pcurve, range) =
                         decode_u32_jet_pcurve_payload(&payload, refusal)?;
                     let support_record = resolve_ref(self.journal, curve_index, support_ref)?;
-                    let support_geom =
-                        self.resolve_surface(curve_index, support_record, refusal, depth + 1)?;
+                    let (support_geom, support_chart) = self.resolve_surface_and_chart(
+                        curve_index,
+                        support_record,
+                        refusal,
+                        depth + 1,
+                    )?;
                     let range = explicit_range.unwrap_or(range);
-                    lift_pcurve_to_3d(&pcurve, &support_geom, range, refusal)
+                    lift_pcurve_with_chart_to_3d(
+                        &pcurve,
+                        &support_geom,
+                        &support_chart,
+                        range,
+                        refusal,
+                    )
                 }
             }
             (ConsolidatedFamily::B, 0x18) => {
@@ -919,15 +1144,27 @@ impl<'a> CarrierResolver<'a> {
                 let mut at = 0;
                 let support_ref = allocation_reference(&payload, &mut at)?;
                 let support_record = resolve_ref(self.journal, curve_index, support_ref)?;
-                let support_geom =
-                    self.resolve_surface(curve_index, support_record, refusal, depth + 1)?;
+                let (support_geom, support_chart) = self.resolve_surface_and_chart(
+                    curve_index,
+                    support_record,
+                    refusal,
+                    depth + 1,
+                )?;
                 let param_pt =
                     b2_parameter_points_from_records(self.data, std::slice::from_ref(record))
                         .next()?;
                 let [uv0, uv1] = param_pt.axis_line()?;
                 if let SolvedSurfaceGeometry::Nurbs(ref surface) = support_geom {
-                    if let Some(iso) = extract_isoparametric_nurbs_curve(surface, uv0, uv1) {
-                        return Some(iso);
+                    let allow_iso = match support_chart {
+                        ConsolidatedCarrierChart::Identity => true,
+                        ConsolidatedCarrierChart::Revolution(_) => uv0[1] == uv1[1],
+                        _ => false,
+                    };
+                    if allow_iso {
+                        let [cu0, cu1] = [support_chart.point(uv0), support_chart.point(uv1)];
+                        if let Some(iso) = extract_isoparametric_nurbs_curve(surface, cu0, cu1) {
+                            return Some(iso);
+                        }
                     }
                 }
                 let line = cadmpeg_ir::geometry::pcurve::LinePcurve::try_new(
@@ -935,9 +1172,10 @@ impl<'a> CarrierResolver<'a> {
                     Point2::new(uv1[0] - uv0[0], uv1[1] - uv0[1]),
                 )
                 .ok()?;
-                lift_pcurve_to_3d(
+                lift_pcurve_with_chart_to_3d(
                     &PcurveGeometry::Line(line),
                     &support_geom,
+                    &support_chart,
                     [0.0, 1.0],
                     refusal,
                 )
@@ -1330,25 +1568,47 @@ pub(in crate::families) fn lift_pcurve_to_3d(
     range: [f64; 2],
     refusal: &mut crate::nurbs::LaneRefusals,
 ) -> Option<NurbsCurve> {
-    if let SolvedSurfaceGeometry::Plane(plane) = surface {
-        if let Some(exact) = lift_plane_pcurve(pcurve, plane, refusal) {
-            return Some(exact);
+    lift_pcurve_with_chart_to_3d(
+        pcurve,
+        surface,
+        &ConsolidatedCarrierChart::Identity,
+        range,
+        refusal,
+    )
+}
+
+fn lift_pcurve_with_chart_to_3d(
+    pcurve: &PcurveGeometry,
+    surface: &SolvedSurfaceGeometry,
+    chart: &ConsolidatedCarrierChart<'_>,
+    range: [f64; 2],
+    refusal: &mut crate::nurbs::LaneRefusals,
+) -> Option<NurbsCurve> {
+    if matches!(
+        (surface, chart),
+        (
+            SolvedSurfaceGeometry::Plane(_),
+            ConsolidatedCarrierChart::Identity
+        )
+    ) {
+        if let SolvedSurfaceGeometry::Plane(plane) = surface {
+            if let Some(exact) = lift_plane_pcurve(pcurve, plane, refusal) {
+                return Some(exact);
+            }
         }
     }
-    fit_edge_with_error(
+    fit_edge_with_error_seeded(
         range,
+        pcurve_seed_knots(pcurve),
         |t| {
             let uv = eval::decode::pcurve_uv(EvaluationAdmission::Standard, pcurve, t)
                 .ok()?
                 .get();
-            let point = eval::decode::surface_point_solved(
-                EvaluationAdmission::Standard,
-                surface,
-                uv.u,
-                uv.v,
-            )
-            .ok()?
-            .get();
+            let [cu, cv] = chart.point([uv.u, uv.v]);
+            let point =
+                eval::decode::surface_point_solved(EvaluationAdmission::Standard, surface, cu, cv)
+                    .ok()?
+                    .get();
             Some([point.x, point.y, point.z])
         },
         DIRECTRIX_FIT_TOLERANCE_MM,
@@ -1402,16 +1662,32 @@ pub(in crate::families) fn extrude_nurbs_curve(
 /// Revolve a 3D `NurbsCurve` around `(origin, axis)` over `[a0, a1]` (radians)
 /// to produce an exact rational tensor-product `NurbsSurface` of degree
 /// `(curve.degree(), 2)`.
+#[cfg(test)]
 pub(in crate::families) fn revolve_nurbs_curve(
     curve: &NurbsCurve,
     origin: Point3,
     axis: UnitVector3,
-    [a0, a1]: [f64; 2],
+    angles: [f64; 2],
 ) -> Option<NurbsSurface> {
+    revolve_nurbs_curve_with_chart(curve, origin, axis, angles, angles).map(|(surf, _)| surf)
+}
+
+pub(super) fn revolve_nurbs_curve_with_chart(
+    curve: &NurbsCurve,
+    origin: Point3,
+    axis: UnitVector3,
+    [a0, a1]: [f64; 2],
+    [v0, v1]: [f64; 2],
+) -> Option<(NurbsSurface, RevolutionChart)> {
     let span = a1 - a0;
+    let v_span = v1 - v0;
     if !a0.is_finite()
         || !a1.is_finite()
         || !span.is_finite()
+        || !v0.is_finite()
+        || !v1.is_finite()
+        || !v_span.is_finite()
+        || v_span <= 0.0
         || span <= MIN_REVOLUTION_SPAN_RAD
         || span > std::f64::consts::TAU + REVOLUTION_FULL_TURN_TOLERANCE_RAD
     {
@@ -1433,6 +1709,7 @@ pub(in crate::families) fn revolve_nurbs_curve(
         _ => 4.0,
     };
     let seg_angle = span / seg_count_f;
+    let seg_v = v_span / seg_count_f;
     let half = 0.5 * seg_angle;
     let cos_half = half.cos();
     if !cos_half.is_finite() || cos_half <= 0.1 {
@@ -1441,18 +1718,18 @@ pub(in crate::families) fn revolve_nurbs_curve(
     let inv_cos = 1.0 / cos_half;
 
     let mut v_knots = Vec::with_capacity(2 * segments + 4);
-    v_knots.extend_from_slice(&[a0, a0, a0]);
+    v_knots.extend_from_slice(&[v0, v0, v0]);
     for seg in 1..segments {
         let seg_f = match seg {
             1 => 1.0,
             2 => 2.0,
             _ => 3.0,
         };
-        let knot = a0 + seg_f * seg_angle;
+        let knot = v0 + seg_f * seg_v;
         v_knots.push(knot);
         v_knots.push(knot);
     }
-    v_knots.extend_from_slice(&[a1, a1, a1]);
+    v_knots.extend_from_slice(&[v1, v1, v1]);
 
     let axis_vec = *axis.as_raw();
     let cols = 2 * segments + 1;
@@ -1483,13 +1760,22 @@ pub(in crate::families) fn revolve_nurbs_curve(
         }
         rows.push(row);
     }
-    NurbsSurface::new(
+    let surface = NurbsSurface::new(
         NurbsSurfaceAxis::new(curve.degree(), curve.knots().clone(), false),
         NurbsSurfaceAxis::new(2, v_knots, false),
         NurbsPoleGrid::Rational { rows },
         false,
     )
-    .ok()
+    .ok()?;
+    Some((
+        surface,
+        RevolutionChart {
+            v0,
+            v1,
+            span,
+            segments,
+        },
+    ))
 }
 
 /// Decode a class-`0x21` 2D B-spline pcurve (`A_21` or `B_21`), supporting both

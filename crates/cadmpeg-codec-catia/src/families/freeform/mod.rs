@@ -41,6 +41,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 mod owned_patch;
 mod parameter_cache;
 mod rolling_ball_patch;
+#[cfg(test)]
+mod standard_carriers_tests;
 
 use crate::assemble::{
     annotate, insert_unresolved_carrier_loss, link_payload_carriers, neutral_model_is_admissible,
@@ -1402,11 +1404,13 @@ fn freeform_surface_carriers_scoped(
         )?;
         let notes = local.take_notes();
         if !notes.is_empty() {
-            scoped
-                .by_a5_offset
-                .entry(record.byte_offset())
-                .or_default()
-                .extend(notes);
+            let pos = sources
+                .get(record.source_index())
+                .and_then(|extents| {
+                    owned_patch::sheet_group::file_offset(extents, record.source_range().start)
+                })
+                .unwrap_or_else(|| record.byte_offset());
+            scoped.by_a5_offset.entry(pos).or_default().extend(notes);
         }
         a5.extend(decoded);
     }
@@ -2447,6 +2451,59 @@ pub(super) fn append_freeform_surface_pools(
 
 type ConsolidatedCarrierKey = (usize, Option<u64>);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RevolutionChart {
+    pub(super) v0: f64,
+    pub(super) v1: f64,
+    pub(super) span: f64,
+    pub(super) segments: usize,
+}
+
+impl RevolutionChart {
+    pub(super) fn map_v(self, v: f64) -> f64 {
+        let v_span = self.v1 - self.v0;
+        if !v.is_finite() || v_span <= 0.0 || self.segments == 0 {
+            return v;
+        }
+        let seg_count_f = match self.segments {
+            1 => 1.0,
+            2 => 2.0,
+            3 => 3.0,
+            _ => 4.0,
+        };
+        let seg_v = v_span / seg_count_f;
+        let seg_angle = self.span / seg_count_f;
+        let half = 0.5 * seg_angle;
+        let tan_quarter = (0.5 * half).tan();
+        if !tan_quarter.is_finite() || tan_quarter.abs() <= f64::EPSILON {
+            return v;
+        }
+        let mut seg_f = match self.segments {
+            1 => 0.0,
+            2 => 1.0,
+            3 => 2.0,
+            _ => 3.0,
+        };
+        for candidate in 0..self.segments {
+            let cand_f = match candidate {
+                0 => 0.0,
+                1 => 1.0,
+                2 => 2.0,
+                _ => 3.0,
+            };
+            if v < self.v0 + (cand_f + 1.0) * seg_v {
+                seg_f = cand_f;
+                break;
+            }
+        }
+        let seg_start = self.v0 + seg_f * seg_v;
+        let frac = (v - seg_start) / seg_v;
+        let delta = (frac - 0.5) * seg_angle;
+        let warped_frac = 0.5 * (1.0 + (0.5 * delta).tan() / tan_quarter);
+        seg_start + warped_frac * seg_v
+    }
+}
+
 enum ConsolidatedCarrierChart<'a> {
     Identity,
     Cylinder {
@@ -2461,6 +2518,7 @@ enum ConsolidatedCarrierChart<'a> {
     Torus {
         torus: &'a crate::families::b2::records::B2Torus,
     },
+    Revolution(RevolutionChart),
     /// Plane isometry carrying a stored chart onto a target plane's chart.
     Rigid {
         /// Row-major linear part.
@@ -2502,6 +2560,7 @@ impl ConsolidatedCarrierChart<'_> {
                 (v - cone.slant_range.lower()) * cone.half_angle.get().cos(),
             ],
             Self::Torus { torus } => [u / torus.major_scale.get(), v / torus.minor_scale.get()],
+            Self::Revolution(rev) => [u, rev.map_v(v)],
             Self::Rigid { linear, offset } => [
                 linear[0][0] * u + linear[0][1] * v + offset[0],
                 linear[1][0] * u + linear[1][1] * v + offset[1],
@@ -2511,7 +2570,7 @@ impl ConsolidatedCarrierChart<'_> {
 
     fn derivative(&self, [u, v]: [f64; 2]) -> [f64; 2] {
         match self {
-            Self::Identity => [u, v],
+            Self::Identity | Self::Revolution(_) => [u, v],
             Self::Cylinder { radius } => [u / radius, v],
             Self::Sphere { radius } => [u / radius, v / radius],
             Self::Cone { cone } => [
@@ -5659,6 +5718,114 @@ mod tests {
         assert_eq!(
             service[0].curve.id.as_str(),
             "catia:consolidated:line-profile-curve#0"
+        );
+    }
+
+    #[test]
+    fn scoped_a5_refusals_retain_nonzero_extent_notes_for_selected_visible_sheets() {
+        use super::{
+            freeform_surface_carriers_scoped, owned_patch, FamilyEntityAdmission,
+            ScopedCarrierRefusals,
+        };
+        use crate::layout::surface_terminal_span_tail as layout;
+        use std::collections::BTreeMap;
+
+        fn b5_group(reference: u8) -> Vec<u8> {
+            let mut payload = vec![0x81, reference, 5, 1];
+            for value in [-1.0_f32, 1.0, -1.0, 1.0, -1.0, 1.0] {
+                payload.extend(value.to_le_bytes());
+            }
+            payload.push(3);
+            let mut bytes = vec![
+                0xb2,
+                0x13,
+                0x5b,
+                u8::try_from(payload.len()).expect("short root"),
+                5,
+            ];
+            bytes.extend(payload);
+            bytes
+        }
+
+        let mut tail = crate::test_support::test_a5a8::a5_surface_tail();
+        tail[layout::PARAMETERS + 8..layout::PARAMETERS + 16]
+            .copy_from_slice(&2.0_f64.to_le_bytes());
+        let mut a5_record = crate::test_support::test_a5a8::a5_surface_stream_with_tail(&tail);
+        a5_record[7] = 0x05;
+
+        let prefix_len = 0x400usize;
+        let mut data = vec![0xaa_u8; prefix_len];
+        let add_sheet_unit = |bytes: &mut Vec<u8>| -> usize {
+            let a5_phys = bytes.len();
+            bytes.extend_from_slice(&a5_record);
+            bytes.extend([0xb2, 0x03, 0x5f, 4, 0x05, 0x82, 0x05, 0x03, 0x05]);
+            bytes.extend([0xb2, 0x03, 0x61, 5, 0x05, 0x81, 0x05, 0x00, 0x13, 0x03]);
+            bytes.extend(b5_group(0x05));
+            a5_phys
+        };
+        let selected_a5_phys = add_sheet_unit(&mut data);
+        let excluded_a5_phys = add_sheet_unit(&mut data);
+
+        let sources = vec![vec![crate::wire::records::SourceExtent::within(
+            &data,
+            prefix_len,
+            data.len(),
+        )
+        .expect("extent")]];
+        let records = crate::wire::records::consolidated_records_in_sources(&data, &sources)
+            .expect("consolidated records");
+
+        let mut scoped = ScopedCarrierRefusals::default();
+        let _carriers = freeform_surface_carriers_scoped(&data, &sources, &records, &mut scoped)
+            .expect("scoped carriers");
+        assert!(scoped.by_a5_offset.contains_key(&selected_a5_phys));
+        assert!(scoped.by_a5_offset.contains_key(&excluded_a5_phys));
+
+        let arena = cadmpeg_core::decode::DecodeArena::new();
+        let (ctx, _) = cadmpeg_core::decode::DecodeContext::from_root_bytes(
+            &data,
+            &arena,
+            &cadmpeg_core::decode::DecodePolicy::desktop(),
+        )
+        .expect("context");
+        let mut ir = CadIr::empty();
+        let mut admission = FamilyEntityAdmission::new(&ctx);
+        let mut annotations = AnnotationBuilder::new();
+        let mut patch_refusal = crate::nurbs::LaneRefusals::new();
+        let selection = crate::container::body_selection::BodySelection {
+            source: 0,
+            allocation_ends: vec![4],
+        };
+        let outcome = owned_patch::append(
+            &mut ir,
+            &mut annotations,
+            &owned_patch::Stream {
+                data: &data,
+                sources: &sources,
+                records: &records,
+                selection: Some(&selection),
+            },
+            &BTreeMap::new(),
+            &mut patch_refusal,
+            &mut admission,
+        )
+        .expect("owned_patch append");
+
+        assert!(outcome.selection_resolved);
+        assert!(outcome.referenced_tensors.contains(&selected_a5_phys));
+        assert!(!outcome.referenced_tensors.contains(&excluded_a5_phys));
+
+        let mut scoped_notes = crate::nurbs::LaneRefusals::new();
+        for (pos, notes) in scoped.by_a5_offset {
+            if !outcome.selection_resolved || outcome.referenced_tensors.contains(&pos) {
+                scoped_notes.extend(notes);
+            }
+        }
+        let retained = scoped_notes.take_notes();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            retained[0].code,
+            crate::loss::CatiaLossCode::GeometrySurfaceParametersNotTransferred.kind()
         );
     }
 }

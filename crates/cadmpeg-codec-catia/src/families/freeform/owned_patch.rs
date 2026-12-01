@@ -6,7 +6,7 @@ mod extrusion;
 mod roster;
 pub(in crate::families::freeform) mod ruled;
 mod sheet_carrier;
-mod sheet_group;
+pub(super) mod sheet_group;
 mod stations;
 pub(in crate::families::freeform) mod surface_fit;
 mod transfer;
@@ -618,6 +618,7 @@ pub(super) fn append(
             patches,
             wires,
             body_roots: &sheets.roots,
+            containers: &sheets.containers,
             selected_face_count,
             selected_wire_count,
             hidden_source,
