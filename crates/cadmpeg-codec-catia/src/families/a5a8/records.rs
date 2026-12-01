@@ -1783,16 +1783,17 @@ pub(in crate::families) fn a5_surface_from_record_in_sources(
     let Some(payload) = record.payload_bytes(data, sources) else {
         return Ok(None);
     };
+    let source_pos = record.byte_offset();
     let frame = ConsolidatedFrame {
-        pos: record.byte_offset(),
+        pos: 0,
         payload: 0,
         end: payload.len(),
         header_token: record.header_token(),
     };
-    if let Some(surface) = a5_surface(&payload, frame, refusal, false)? {
+    if let Some(surface) = a5_surface_with_offset(&payload, frame, source_pos, refusal, false)? {
         return Ok(Some(surface));
     }
-    a5_surface(&payload, frame, refusal, true)
+    a5_surface_with_offset(&payload, frame, source_pos, refusal, true)
 }
 
 fn a5_surfaces_in_scope(
@@ -1816,22 +1817,31 @@ fn a5_surfaces_in_scope(
             end: end.end,
             header_token: record.header_token(),
         };
-        if let Some(surface) = a5_surface(data, frame, refusal, owned)? {
+        if let Some(surface) = a5_surface_with_offset(data, frame, frame.pos, refusal, owned)? {
             surfaces.push(surface);
         }
     }
     Ok(surfaces)
 }
 
+#[cfg(test)]
 fn a5_surface(
     data: &[u8],
     frame: ConsolidatedFrame,
     refusal: &mut crate::nurbs::LaneRefusals,
     owned: bool,
 ) -> Result<Option<FreeformSurface>, CodecError> {
-    let ConsolidatedFrame {
-        pos, payload, end, ..
-    } = frame;
+    a5_surface_with_offset(data, frame, frame.pos, refusal, owned)
+}
+
+fn a5_surface_with_offset(
+    data: &[u8],
+    frame: ConsolidatedFrame,
+    source_offset: usize,
+    refusal: &mut crate::nurbs::LaneRefusals,
+    owned: bool,
+) -> Result<Option<FreeformSurface>, CodecError> {
+    let ConsolidatedFrame { payload, end, .. } = frame;
     let mut at = payload;
     let Some(u_degree) = data.get(at).and_then(|&byte| a5_int(byte)) else {
         return Ok(None);
@@ -1966,10 +1976,10 @@ fn a5_surface(
             false,
         ),
         refusal,
-        format_args!("a5 NURBS surface record at byte {pos}"),
+        format_args!("a5 NURBS surface record at byte {source_offset}"),
     );
     if geometry.is_some() && !identity_chart {
-        refusal.push_surface_parameters_not_transferred(pos, parameters);
+        refusal.push_surface_parameters_not_transferred(source_offset, parameters);
     }
     let extrapolation = tail.descriptors.filter(|descriptors| {
         *descriptors != [(0, None); 2]
@@ -1978,17 +1988,17 @@ fn a5_surface(
     });
     if let (true, Some(descriptors)) = (geometry.is_some(), extrapolation) {
         refusal.push_surface_extrapolation_not_transferred(
-            pos,
+            source_offset,
             descriptors,
             tail.flags,
             &tail.continuation,
         );
     }
     if geometry.is_some() && inferred_weights {
-        refusal.push_surface_weights_inferred(pos);
+        refusal.push_surface_weights_inferred(source_offset);
     }
     Ok(geometry.map(|geometry| FreeformSurface {
-        pos,
+        pos: source_offset,
         identity: None,
         geometry,
     }))

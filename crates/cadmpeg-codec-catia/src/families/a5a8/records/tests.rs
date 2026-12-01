@@ -1660,3 +1660,46 @@ fn owned_rolling_ball_scalar_map_uses_the_terminal_span() {
         None
     );
 }
+
+#[test]
+fn a5_surface_from_record_in_sources_decodes_padded_and_spanning_records() {
+    let record_bytes = a5_surface_stream();
+    let pad_len = record_bytes.len() + 64;
+    let mut data = vec![0xaa_u8; pad_len];
+    let prelude = [0xb2_u8, 0x03, 0x20, 0x01, 0x05, 0x00];
+    data.extend_from_slice(&prelude);
+    let record_offset = data.len();
+    data.extend_from_slice(&record_bytes);
+    let split = record_offset + 24;
+    let extents = vec![
+        crate::wire::records::SourceExtent::within(&data, pad_len, split).expect("first extent"),
+        crate::wire::records::SourceExtent::within(&data, split, data.len())
+            .expect("second extent"),
+    ];
+    let records = crate::wire::records::consolidated_records_in_sources(
+        &data,
+        std::slice::from_ref(&extents),
+    )
+    .expect("scan spanning consolidated records");
+    let record = records
+        .iter()
+        .find(|rec| rec.class() == 0x34)
+        .expect("A_34 record");
+    assert!(
+        record.byte_offset()
+            > record
+                .payload_bytes(&data, std::slice::from_ref(&extents))
+                .unwrap()
+                .len()
+    );
+    let mut refusal = crate::nurbs::LaneRefusals::new();
+    let surface = super::a5_surface_from_record_in_sources(
+        &data,
+        std::slice::from_ref(&extents),
+        record,
+        &mut refusal,
+    )
+    .expect("decode succeeds")
+    .expect("padded spanning A_34 decodes");
+    assert_eq!(surface.pos, record_offset);
+}
