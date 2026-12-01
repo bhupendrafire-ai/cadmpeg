@@ -26,6 +26,9 @@ pub(super) struct ProductGraph<'a> {
     pub(super) split: Vec<String>,
     /// The instance paths that name no occurrence of the document.
     pub(super) unresolved: Vec<String>,
+    /// For each copy of an occurrence in a split instance, the document
+    /// occurrence it copies.
+    pub(super) occurrence_origins: HashMap<OccurrenceId, OccurrenceId>,
     /// The document definitions that every instance of which was split, so
     /// that nothing places them, each with its bodies that no emitted
     /// definition shows. Neither the definitions nor the occurrences they own
@@ -64,6 +67,7 @@ pub(super) fn lower(ir: &CadIr) -> ProductGraph<'_> {
         shared_products: HashMap::new(),
         split: Vec::new(),
         unresolved: Vec::new(),
+        occurrence_origins: HashMap::new(),
         omitted: Vec::new(),
     };
     let mut lowering = Lowering {
@@ -270,6 +274,9 @@ impl Lowering<'_> {
         }
         variant.occurrences = copies.iter().map(|(copy, _)| copy.id.clone()).collect();
         for (copy, origin) in copies {
+            self.graph
+                .occurrence_origins
+                .insert(copy.id.clone(), origin.clone());
             self.occurrence_index
                 .insert(copy.id.clone(), self.graph.occurrences.len());
             self.graph.occurrences.push(Cow::Owned(copy));

@@ -1237,3 +1237,106 @@ fn writer_supports_caller_file_description_and_is_byte_deterministic() {
     assert!(text.starts_with("ISO-10303-21;\n"));
     assert!(!text.contains("\r\n"));
 }
+
+#[test]
+fn writer_preserves_hidden_occurrence_visibility_in_instance_split_definition() {
+    let mut ir = placed_subassembly();
+    ir.model
+        .occurrences
+        .iter_mut()
+        .find(|row| row.id.as_str() == "test:model:occurrence#component")
+        .expect("component occurrence")
+        .visible = Some(false);
+    let body = ir.geometry.bodies[0].id.clone();
+    for product in &mut ir.model.product_definitions {
+        if product.id.as_str() == "test:model:product-definition#component" {
+            product.bodies.clear();
+        }
+        if product.id.as_str() == "test:model:product-definition#model" {
+            product
+                .instance_bodies
+                .push(cadmpeg_ir::products::InstanceBodies {
+                    occurrence: path(&[
+                        "test:model:occurrence#second-assembly",
+                        "test:model:occurrence#component",
+                    ]),
+                    bodies: vec![body.clone()],
+                });
+        }
+    }
+
+    let mut output = Vec::new();
+    let report = write_step(
+        &ir,
+        &mut output,
+        StepSchema::Ap242Edition3,
+        &StepWriteOptions::default(),
+    )
+    .expect("write instance-split hidden occurrence");
+    assert_eq!(
+        losses(&report, StepLossCode::OccurrenceMetadataOmitted),
+        0,
+        "{:#?}",
+        report.losses
+    );
+    let text = String::from_utf8(output.clone()).expect("STEP text");
+    assert!(text.contains("INVISIBILITY("), "{text}");
+
+    let decoded = StepCodec::default()
+        .decode(&mut Cursor::new(output), &DecodeOptions::default())
+        .expect("decode instance-split hidden occurrence");
+    let hidden_count = decoded
+        .ir()
+        .model
+        .occurrences
+        .iter()
+        .filter(|occ| occ.visible == Some(false))
+        .count();
+    assert_eq!(
+        hidden_count, 2,
+        "both original and split-instance component occurrences must decode visible = Some(false): {:#?}",
+        decoded.ir().model.occurrences
+    );
+}
+
+#[test]
+fn writer_charges_metadata_omitted_for_hidden_occurrence_without_cdsr() {
+    let mut ir = unit_cube().expect("unit cube fixture is admitted");
+    let body = ir.geometry.bodies[0].id.clone();
+    let mut external = ProductDefinition::new(
+        ProductDefinitionId::mint("test:model:product-definition#external")
+            .expect("identity grammar"),
+        Storage::External(ExternalDocument::default()),
+    );
+    external.kind = Some(cadmpeg_ir::products::ProductDefinitionKind::Part);
+    ir.model.product_definitions = vec![
+        root_definition(
+            "test:model:product-definition#assembly",
+            &["test:model:occurrence#ext-hidden"],
+        ),
+        unnamed_definition("test:model:product-definition#part-0", vec![body]),
+        external,
+    ];
+    let mut ext_hidden = named_occurrence(
+        "test:model:occurrence#ext-hidden",
+        "test:model:product-definition#external",
+        "ExtHidden",
+    );
+    ext_hidden.visible = Some(false);
+    ir.model.occurrences = vec![ext_hidden];
+
+    let mut output = Vec::new();
+    let report = write_step(
+        &ir,
+        &mut output,
+        StepSchema::Ap242Edition3,
+        &StepWriteOptions::default(),
+    )
+    .expect("write hidden external occurrence");
+    assert_eq!(
+        losses(&report, StepLossCode::OccurrenceMetadataOmitted),
+        1,
+        "{:#?}",
+        report.losses
+    );
+}

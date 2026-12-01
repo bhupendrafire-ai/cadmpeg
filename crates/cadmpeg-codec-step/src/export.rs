@@ -458,7 +458,7 @@ pub(crate) struct Builder<'a> {
     body_step_item_refs: HashMap<String, Vec<Ref>>,
     product_step_refs: HashMap<String, Ref>,
     occurrence_step_refs: HashMap<String, Ref>,
-    occurrence_cdsr_refs: BTreeMap<String, Ref>,
+    hidden_occurrence_cdsr_refs: BTreeMap<String, (OccurrenceId, Ref)>,
     emitted_hidden_occurrences: BTreeSet<OccurrenceId>,
     tessellation_step_refs: HashMap<String, Ref>,
     pmi_step_refs: HashMap<String, Ref>,
@@ -706,7 +706,7 @@ impl<'a> Builder<'a> {
             body_step_item_refs: HashMap::new(),
             product_step_refs: HashMap::new(),
             occurrence_step_refs: HashMap::new(),
-            occurrence_cdsr_refs: BTreeMap::new(),
+            hidden_occurrence_cdsr_refs: BTreeMap::new(),
             emitted_hidden_occurrences: BTreeSet::new(),
             tessellation_step_refs: HashMap::new(),
             pmi_step_refs: HashMap::new(),
@@ -1894,8 +1894,15 @@ impl<'a> Builder<'a> {
                 "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION",
                 &format!("{relationship},{usage_shape}"),
             );
-            self.occurrence_cdsr_refs
-                .insert(occurrence.id.as_str().to_owned(), cdsr);
+            if occurrence.visible == Some(false) {
+                let origin = graph
+                    .occurrence_origins
+                    .get(&occurrence.id)
+                    .unwrap_or(&occurrence.id)
+                    .clone();
+                self.hidden_occurrence_cdsr_refs
+                    .insert(occurrence.id.as_str().to_owned(), (origin, cdsr));
+            }
         }
     }
 
@@ -2816,15 +2823,11 @@ impl<'a> Builder<'a> {
         }
         self.hidden_bodies_without_items
             .extend(hidden_without_items);
-        for occurrence in &self.ir.model.occurrences {
-            if occurrence.visible != Some(false) {
-                continue;
-            }
-            if let Some(&reference) = self.occurrence_cdsr_refs.get(occurrence.id.as_str()) {
-                hidden.push(reference);
-                self.emitted_hidden_occurrences
-                    .insert(occurrence.id.clone());
-            }
+        for (origin_id, reference) in
+            std::mem::take(&mut self.hidden_occurrence_cdsr_refs).into_values()
+        {
+            hidden.push(reference);
+            self.emitted_hidden_occurrences.insert(origin_id);
         }
         if !hidden.is_empty() {
             self.emitter.emit("INVISIBILITY", &refs(&hidden));
