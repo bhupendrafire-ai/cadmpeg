@@ -839,7 +839,9 @@ fn classify_prtcont_class(class_name: &str) -> Option<CatiaFeatureKind> {
 fn is_gsm_housekeeping(class_name: &str) -> bool {
     matches!(
         class_name,
-        "GSMGeom"
+        "GSMInternal"
+            | "GSMMultiExtractConstraint"
+            | "GSMGeom"
             | "GSMZeroDim"
             | "GSMMonoDim"
             | "GSMBiDim"
@@ -962,7 +964,10 @@ mod tests {
     fn dumb_isolated_solid_reports_has_history_false() {
         let entities = vec![
             mk_entity(0, 1, "MechanicalTool", Some("PartBody")),
-            mk_entity(1, 2, "Solid", Some("Solid.1")),
+            mk_entity(1, 2, "GSMInternal", None),
+            mk_entity(2, 3, "GSMInternal", None),
+            mk_entity(3, 4, "GSMInternal", None),
+            mk_entity(4, 5, "Solid", Some("Solid.1")),
         ];
         let summary = summarize_entities(&entities);
         assert!(!summary.has_history);
