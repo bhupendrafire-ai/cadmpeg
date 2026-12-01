@@ -104,8 +104,16 @@ use cadmpeg_ir::ContainerSummary;
 pub struct CatiaCodec;
 
 pub use container::body_metadata::{
-    decode_v5_body_metadata, decode_v5_prtcont_bodies, CatiaBodyContainerKind, CatiaBodyMetadata,
+    apply_v5_color_override, attach_v5_7c0b_body_appearances, decode_v5_body_metadata,
+    decode_v5_prtcont_bodies, decode_v5_vp_color_rgba, CatiaBodyContainerKind, CatiaBodyMetadata,
     CatiaPrtContBody,
+};
+pub use container::product_properties::{
+    decode_v5_product_properties, CatiaProductProperties, CatiaProductSource,
+};
+pub use container::spec_tree::{
+    decode_v5_spec_tree_summary, populate_cad_ir_spec_tree, CatiaFeatureKind,
+    CatiaFeatureTreeSummary, CatiaSpecTreeNode,
 };
 pub use container::{classify_v5_document, V5DocumentKind, V5OuterStreamView};
 

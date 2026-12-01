@@ -17,6 +17,8 @@
 
 pub(crate) mod body_metadata;
 pub(crate) mod body_selection;
+pub(crate) mod product_properties;
+pub(crate) mod spec_tree;
 
 use cadmpeg_core::decode::{index_from_u32, u64_from_index};
 

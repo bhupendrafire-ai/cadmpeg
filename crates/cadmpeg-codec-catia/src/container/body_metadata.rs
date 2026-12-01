@@ -20,11 +20,17 @@
 //!   allocation ends in `CGMGeom`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use cadmpeg_core::bytes::find_from;
 use cadmpeg_core::decode::{index_from_u32, View};
+use cadmpeg_ir::appearance::{Appearance, AppearanceBinding, AppearanceTarget};
+use cadmpeg_ir::hash::LowerHex;
+use cadmpeg_ir::ids::{AppearanceBindingId, AppearanceId};
+use cadmpeg_ir::references::InstanceTarget;
+use cadmpeg_ir::topology::Color;
+use cadmpeg_ir::CadIr;
 
 use super::body_selection;
 use super::{
@@ -41,13 +47,19 @@ const MAX_BAGREP_DEPTH: usize = 64;
 const MAX_BAGREP_CHILDREN: usize = 65_536;
 
 /// Maximum number of `7C05` entity records parsed in a `CATPrtCont` stream.
-const MAX_PRTCONT_ENTITIES: usize = 262_144;
+pub(crate) const MAX_PRTCONT_ENTITIES: usize = 262_144;
 
 /// `VPGlobal` byte-0 bit indicating an explicit `Show`/`NoShow` attribute override.
 const VPGLOBAL_SHOW_PRESENT_BIT: u8 = 0x01;
 
 /// `VPGlobal` byte-0 bit indicating `NoShow` (hidden) when [`VPGLOBAL_SHOW_PRESENT_BIT`] is set.
 const VPGLOBAL_NOSHOW_BIT: u8 = 0x08;
+
+/// Graphic-property (`VPMesh` / `VPAsm`) byte-0 bit indicating RGB bytes follow.
+const VP_COLOR_RGB_BIT: u8 = 0x01;
+
+/// Graphic-property (`VPMesh` / `VPAsm`) byte-0 bit indicating an opacity byte follows RGB.
+const VP_COLOR_ALPHA_BIT: u8 = 0x02;
 
 /// Structural container kind owning a CATIA V5 body in `CATPrtCont`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,6 +83,8 @@ pub struct CatiaBodyMetadata {
     /// Decoded body-level visibility (`Some(true)` = shown, `Some(false)` = `NoShow`/hidden,
     /// `None` = absent/unresolved).
     pub visible: Option<bool>,
+    /// Decoded `7C0B` graphic color override `[r, g, b, a]` (0..=255), when present.
+    pub color_rgba: Option<[u8; 4]>,
     /// Structural container kind (`PartBody`, `HybridBody`, `GeometricalSet`, `Other`).
     pub container_kind: CatiaBodyContainerKind,
     /// Raw `CATPrtCont` container class name (e.g. `"MechanicalTool"`, `"HybridBody"`, `"GSMTool"`).
@@ -101,22 +115,26 @@ pub struct CatiaPrtContBody {
     /// Explicit `VPGlobal` visibility (`Some(true)` = `Show`, `Some(false)` = `NoShow`,
     /// `None` = no explicit `Show`/`NoShow` override in `VPGlobal`).
     pub explicit_visible: Option<bool>,
+    /// Decoded `7C0B` graphic color override `[r, g, b, a]` (0..=255), when present.
+    pub color_rgba: Option<[u8; 4]>,
 }
 
 #[derive(Debug, Clone)]
-struct PrtContEntity {
-    entity_id: u32,
-    class_name: Option<String>,
-    subtype_name: Option<String>,
-    alias: Option<String>,
-    vp_global_visible: Option<bool>,
+pub(crate) struct PrtContEntity {
+    pub(crate) ordinal: usize,
+    pub(crate) entity_id: u32,
+    pub(crate) class_name: Option<String>,
+    pub(crate) subtype_name: Option<String>,
+    pub(crate) alias: Option<String>,
+    pub(crate) vp_global_visible: Option<bool>,
+    pub(crate) vp_color_rgba: Option<[u8; 4]>,
 }
 
 #[derive(Debug, Default)]
-struct PrtContIndex {
-    entities_by_id: HashMap<u32, PrtContEntity>,
-    entities_ordered: Vec<PrtContEntity>,
-    value_block_complete: bool,
+pub(crate) struct PrtContIndex {
+    pub(crate) entities_by_id: HashMap<u32, PrtContEntity>,
+    pub(crate) entities_ordered: Vec<PrtContEntity>,
+    pub(crate) value_block_complete: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,6 +161,27 @@ pub(crate) fn decode_vp_global_visibility(inline_bytes: &[u8]) -> Option<bool> {
         return None;
     }
     Some(flags & VPGLOBAL_NOSHOW_BIT == 0)
+}
+
+/// Decode RGB/RGBA graphic color bytes from a `7C0B` `VPMesh` or `VPAsm` inline packet.
+///
+/// Bit 0 (`0x01`) signals RGB bytes at offsets `1..4`; bit 1 (`0x02`) signals an
+/// explicit opacity byte at offset `4` (`0xFF` when absent).
+#[must_use]
+pub fn decode_v5_vp_color_rgba(inline_bytes: &[u8]) -> Option<[u8; 4]> {
+    let flags = *inline_bytes.first()?;
+    if flags & VP_COLOR_RGB_BIT == 0 {
+        return None;
+    }
+    let r = *inline_bytes.get(1)?;
+    let g = *inline_bytes.get(2)?;
+    let b = *inline_bytes.get(3)?;
+    let a = if flags & VP_COLOR_ALPHA_BIT != 0 {
+        *inline_bytes.get(4)?
+    } else {
+        0xff
+    };
+    Some([r, g, b, a])
 }
 
 /// Resolve per-population body metadata for standard FBB populations whose face
@@ -277,9 +316,212 @@ pub fn decode_v5_prtcont_bodies(data: &[u8]) -> Vec<CatiaPrtContBody> {
                 container_class: class_name,
                 name,
                 explicit_visible: entity.vp_global_visible,
+                color_rgba: entity.vp_color_rgba,
             })
         })
         .collect()
+}
+
+/// Attach decoded `CATPrtCont` `7C0B` body graphic colors as `Appearance` and
+/// `AppearanceBinding` records on `ir` bodies that do not already carry
+/// body-level or face-level color bindings.
+///
+/// Returns the number of new body appearance bindings inserted.
+pub fn attach_v5_7c0b_body_appearances(data: &[u8], ir: &mut CadIr) -> usize {
+    if ir.geometry.bodies.is_empty() {
+        return 0;
+    }
+    let body_meta = decode_v5_body_metadata(data);
+    let prt_bodies = decode_v5_prtcont_bodies(data);
+
+    let mut color_by_name: HashMap<String, [u8; 4]> = HashMap::new();
+    for meta in &body_meta {
+        if let (Some(name), Some(rgba)) = (meta.name.as_deref(), meta.color_rgba) {
+            color_by_name.entry(name.to_owned()).or_insert(rgba);
+        }
+    }
+    for body in &prt_bodies {
+        if let (Some(name), Some(rgba)) = (body.name.as_deref(), body.color_rgba) {
+            color_by_name.entry(name.to_owned()).or_insert(rgba);
+        }
+    }
+    let meta_colors_ordered: Vec<Option<[u8; 4]>> =
+        body_meta.iter().map(|m| m.color_rgba).collect();
+    let prt_colors_ordered: Vec<Option<[u8; 4]>> =
+        prt_bodies.iter().map(|b| b.color_rgba).collect();
+    let fallback_single_color = body_meta
+        .iter()
+        .find_map(|m| m.color_rgba)
+        .or_else(|| prt_bodies.iter().find_map(|b| b.color_rgba));
+
+    let styled_bodies: HashSet<&str> = ir
+        .model
+        .appearance_bindings
+        .iter()
+        .filter_map(|binding| match &binding.target.entity {
+            AppearanceTarget::Body(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let styled_faces: HashSet<&str> = ir
+        .model
+        .appearance_bindings
+        .iter()
+        .filter_map(|binding| match &binding.target.entity {
+            AppearanceTarget::Face(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let mut body_has_face_color: HashSet<String> = HashSet::new();
+    if !styled_faces.is_empty() {
+        let region_body: HashMap<&str, &str> = ir
+            .geometry
+            .regions
+            .iter()
+            .map(|region| (region.id.as_str(), region.body.as_str()))
+            .collect();
+        let shell_body: HashMap<&str, &str> = ir
+            .geometry
+            .shells
+            .iter()
+            .filter_map(|shell| {
+                let body = region_body.get(shell.region.as_str()).copied()?;
+                Some((shell.id.as_str(), body))
+            })
+            .collect();
+        for face in &ir.geometry.faces {
+            if styled_faces.contains(face.id.as_str()) {
+                if let Some(&body_id) = shell_body.get(face.shell.as_str()) {
+                    body_has_face_color.insert(body_id.to_owned());
+                }
+            }
+        }
+    }
+
+    let targets: Vec<(usize, cadmpeg_ir::ids::BodyId, [u8; 4])> = ir
+        .geometry
+        .bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, body)| {
+            if styled_bodies.contains(body.id.as_str())
+                || body_has_face_color.contains(body.id.as_str())
+            {
+                return None;
+            }
+            let color = body
+                .name
+                .as_deref()
+                .and_then(|name| color_by_name.get(name).copied())
+                .or_else(|| meta_colors_ordered.get(ordinal).copied().flatten())
+                .or_else(|| prt_colors_ordered.get(ordinal).copied().flatten())
+                .or_else(|| {
+                    (ir.geometry.bodies.len() == 1)
+                        .then_some(fallback_single_color)
+                        .flatten()
+                })?;
+            Some((ordinal, body.id.clone(), color))
+        })
+        .collect();
+
+    let mut attached = 0usize;
+    for (ordinal, body_id, rgba) in targets {
+        if insert_v5_body_appearance_binding(ir, body_id, rgba, &format!("7c0b-{ordinal}")) {
+            attached += 1;
+        }
+    }
+    attached
+}
+
+/// Apply an instance-level RGBA color override onto every body in `ir` that does not
+/// already have a conflicting override for `scope_key`, replacing prior body-level
+/// bindings on those bodies so assembly-level graphic overrides take precedence.
+///
+/// Returns the number of body bindings inserted.
+pub fn apply_v5_color_override(ir: &mut CadIr, rgba: [u8; 4], scope_key: &str) -> usize {
+    if ir.geometry.bodies.is_empty() {
+        return 0;
+    }
+    let body_ids: Vec<cadmpeg_ir::ids::BodyId> =
+        ir.geometry.bodies.iter().map(|b| b.id.clone()).collect();
+    let body_id_set: HashSet<&str> = body_ids
+        .iter()
+        .map(cadmpeg_ir::ids::BodyId::as_str)
+        .collect();
+    // Remove existing body-level bindings on these bodies so the override never conflicts.
+    ir.model
+        .appearance_bindings
+        .retain(|binding| match &binding.target.entity {
+            AppearanceTarget::Body(id) => !body_id_set.contains(id.as_str()),
+            _ => true,
+        });
+    let mut attached = 0usize;
+    for (ordinal, body_id) in body_ids.into_iter().enumerate() {
+        if insert_v5_body_appearance_binding(ir, body_id, rgba, &format!("{scope_key}-{ordinal}")) {
+            attached += 1;
+        }
+    }
+    attached
+}
+
+fn insert_v5_body_appearance_binding(
+    ir: &mut CadIr,
+    body_id: cadmpeg_ir::ids::BodyId,
+    rgba: [u8; 4],
+    tag: &str,
+) -> bool {
+    let hex = format!("{}", LowerHex(&rgba));
+    let Ok(appearance_id) = AppearanceId::mint(format!("catia:appearance:rgba#{hex}")) else {
+        return false;
+    };
+    if !ir
+        .model
+        .appearances
+        .iter()
+        .any(|appearance| appearance.id == appearance_id)
+    {
+        ir.model.appearances.push(Appearance {
+            id: appearance_id.clone(),
+            name: None,
+            library_id: None,
+            asset_guid: None,
+            visual_guid: None,
+            physical_token: None,
+            schema: Some("CATIA V5 7C0B graphic property".to_owned()),
+            category: None,
+            base_color: Some(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])),
+            properties: BTreeMap::new(),
+            textures: Vec::new(),
+            native_ref: None,
+        });
+    }
+    let Ok(binding_id) =
+        AppearanceBindingId::mint(format!("catia:appearance:7c0b-binding#{tag}:{hex}"))
+    else {
+        return false;
+    };
+    if ir
+        .model
+        .appearance_bindings
+        .iter()
+        .any(|existing| existing.id == binding_id)
+    {
+        return false;
+    }
+    ir.model.appearance_bindings.push(AppearanceBinding {
+        id: binding_id,
+        target: InstanceTarget::new(AppearanceTarget::Body(body_id)),
+        appearance: appearance_id,
+        precedence: None,
+        source_entity_id: None,
+        object_type: Some("Body".to_owned()),
+        visible: None,
+        channels: BTreeMap::new(),
+        native_ref: None,
+    });
+    true
 }
 
 fn classify_container_class(class_name: &str) -> CatiaBodyContainerKind {
@@ -302,6 +544,7 @@ fn build_body_metadata(
     let mut feature_entity_id: Option<u32> = None;
     let mut body_name: Option<String> = None;
     let mut explicit_vp_visible: Option<bool> = None;
+    let mut resolved_color_rgba: Option<[u8; 4]> = None;
     let mut any_mds_hidden = false;
     let mut all_mds_shown = !rep.ancestors.is_empty();
 
@@ -315,6 +558,9 @@ fn build_body_metadata(
         let Some(entity) = prt_index.entities_by_id.get(&ancestor.entity_id) else {
             continue;
         };
+        if let Some(rgba) = entity.vp_color_rgba {
+            resolved_color_rgba = Some(rgba);
+        }
         if let Some(vis) = entity.vp_global_visible {
             if !vis {
                 explicit_vp_visible = Some(false);
@@ -388,6 +634,7 @@ fn build_body_metadata(
     CatiaBodyMetadata {
         name: body_name,
         visible,
+        color_rgba: resolved_color_rgba,
         container_kind,
         container_class,
         container_entity_id,
@@ -397,7 +644,7 @@ fn build_body_metadata(
     }
 }
 
-fn declared_outer_stream_bytes<'a>(
+pub(crate) fn declared_outer_stream_bytes<'a>(
     data: &'a [u8],
     outer: Option<&InnerDir>,
     declarations: &[OuterContainerDeclaration],
@@ -450,7 +697,7 @@ fn rep_contains_fbb_run(mds: &[u8], range: &Range<usize>) -> bool {
 }
 
 /// Read a catalog entry selector (`0x32 <one_based:u32le>` or compact `byte >= 0x34`).
-fn read_catalog_selector(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+pub(crate) fn read_catalog_selector(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     let lead = *bytes.get(pos)?;
     if lead == 0x32 {
         let one_based = View::u32_le_at(bytes, pos.checked_add(1)?)?;
@@ -469,7 +716,7 @@ fn read_catalog_selector(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
 
 /// Read an unsigned integer atom used inside `7C0B` value blocks
 /// (`0x80 <u32le>`, `0x81..=0xD0`, or `0xD1..=0xE4 <lo>`).
-fn read_vb_int(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
+pub(crate) fn read_vb_int(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
     let lead = *bytes.get(pos)?;
     if lead == 0x80 {
         let value = View::u32_le_at(bytes, pos.checked_add(1)?)?;
@@ -491,13 +738,13 @@ fn read_vb_int(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
     None
 }
 
-struct RawEntityRecord<'a> {
-    entity_id: u32,
-    def_body: &'a [u8],
-    value_body: &'a [u8],
+pub(crate) struct RawEntityRecord<'a> {
+    pub(crate) entity_id: u32,
+    pub(crate) def_body: &'a [u8],
+    pub(crate) value_body: &'a [u8],
 }
 
-fn parse_7c05_run(prt: &[u8]) -> Option<(Vec<RawEntityRecord<'_>>, usize)> {
+pub(crate) fn parse_7c05_run(prt: &[u8]) -> Option<(Vec<RawEntityRecord<'_>>, usize)> {
     let mut pos = find_from(prt, &[0x7c, 0x05], 0)?;
     let mut records = Vec::new();
     while prt.get(pos..pos.checked_add(2)?) == Some(&[0x7c, 0x05]) {
@@ -558,7 +805,7 @@ fn extract_inline_entity_id(record: &[u8]) -> Option<u32> {
     View::u32_le_at(record, id_offset)
 }
 
-fn parse_prtcont_index(prt: &[u8]) -> Option<PrtContIndex> {
+pub(crate) fn parse_prtcont_index(prt: &[u8]) -> Option<PrtContIndex> {
     let (raw_entities, end_7c05) = parse_7c05_run(prt)?;
     let pos_7c08 = if prt.get(end_7c05..end_7c05.checked_add(2)?) == Some(&[0x7c, 0x08]) {
         end_7c05
@@ -600,13 +847,16 @@ fn parse_prtcont_index(prt: &[u8]) -> Option<PrtContIndex> {
         .collect();
 
     let vp_global_index = catalog_values.iter().position(|&value| value == "VPGlobal");
+    let vp_mesh_index = catalog_values.iter().position(|&value| value == "VPMesh");
+    let vp_asm_index = catalog_values.iter().position(|&value| value == "VPAsm");
     let mm_alias_index = catalog_values.iter().position(|&value| value == "MMAlias");
 
-    let parsed_vis = vb_payload.and_then(|payload| {
-        let entries = parse_7c0b_visibility(payload, vp_global_index)?;
+    let parsed_vp = vb_payload.and_then(|payload| {
+        let entries =
+            parse_7c0b_visual_props(payload, vp_global_index, vp_mesh_index, vp_asm_index)?;
         (entries.len() == raw_entities.len()).then_some(entries)
     });
-    let value_block_complete = parsed_vis.is_some();
+    let value_block_complete = parsed_vp.is_some();
 
     let mut index = PrtContIndex {
         entities_by_id: HashMap::with_capacity(raw_entities.len()),
@@ -618,15 +868,18 @@ fn parse_prtcont_index(prt: &[u8]) -> Option<PrtContIndex> {
         let (class_name, subtype_name) = decode_entity_class_pair(raw.def_body, &catalog_values);
         let alias = mm_alias_index
             .and_then(|mm_idx| extract_mm_alias(raw.value_body, mm_idx, &catalog_values));
-        let vp_global_visible = parsed_vis
+        let (vp_global_visible, vp_color_rgba) = parsed_vp
             .as_ref()
-            .and_then(|entries| entries.get(ordinal).copied().flatten());
+            .and_then(|entries| entries.get(ordinal).copied())
+            .unwrap_or((None, None));
         let entity = PrtContEntity {
+            ordinal,
             entity_id: raw.entity_id,
             class_name,
             subtype_name,
             alias,
             vp_global_visible,
+            vp_color_rgba,
         };
         index
             .entities_by_id
@@ -684,10 +937,22 @@ fn extract_mm_alias(
 /// (`VPGlobal` explicit visibility) per `7C05` entity record.
 ///
 /// Returns `None` if any byte fails to match the self-describing `7C0B` grammar.
+#[cfg(test)]
 fn parse_7c0b_visibility(
     payload: &[u8],
     vp_global_index: Option<usize>,
 ) -> Option<Vec<Option<bool>>> {
+    parse_7c0b_visual_props(payload, vp_global_index, None, None)
+        .map(|entries| entries.into_iter().map(|(vis, _)| vis).collect())
+}
+
+/// Extract per-entity visibility and RGBA color pairs from a `7C0B` block.
+fn parse_7c0b_visual_props(
+    payload: &[u8],
+    vp_global_index: Option<usize>,
+    vp_mesh_index: Option<usize>,
+    vp_asm_index: Option<usize>,
+) -> Option<Vec<(Option<bool>, Option<[u8; 4]>)>> {
     let mut at = 0;
     let mut entities = Vec::new();
     while at < payload.len() {
@@ -695,20 +960,25 @@ fn parse_7c0b_visibility(
         let prop_count = usize::try_from(count_plus_1.checked_sub(1)?).ok()?;
         at = next;
         let mut entity_vis: Option<bool> = None;
+        let mut entity_color: Option<[u8; 4]> = None;
         for _ in 0..prop_count {
             let (key_idx, after_key) = read_catalog_selector(payload, at)?;
             at = after_key;
             let (inline_slice, after_val) = skip_7c0b_value(payload, at)?;
             at = after_val;
-            if vp_global_index == Some(key_idx) {
-                if let Some(inline) = inline_slice {
+            if let Some(inline) = inline_slice {
+                if vp_global_index == Some(key_idx) {
                     if let Some(vis) = decode_vp_global_visibility(inline) {
                         entity_vis = Some(vis);
+                    }
+                } else if vp_mesh_index == Some(key_idx) || vp_asm_index == Some(key_idx) {
+                    if let Some(rgba) = decode_v5_vp_color_rgba(inline) {
+                        entity_color = Some(rgba);
                     }
                 }
             }
         }
-        entities.push(entity_vis);
+        entities.push((entity_vis, entity_color));
     }
     (at == payload.len()).then_some(entities)
 }
@@ -717,7 +987,7 @@ fn parse_7c0b_visibility(
 ///
 /// Returns `(Some(inline_bytes), next_offset)` for an `8E <E8..=EF> 84 <bytes>`
 /// inline packet, and `(None, next_offset)` for all other value forms.
-fn skip_7c0b_value(payload: &[u8], pos: usize) -> Option<(Option<&[u8]>, usize)> {
+pub(crate) fn skip_7c0b_value(payload: &[u8], pos: usize) -> Option<(Option<&[u8]>, usize)> {
     let lead = *payload.get(pos)?;
     match lead {
         0x81 => Some((None, pos.checked_add(1)?)),
@@ -1216,5 +1486,38 @@ mod tests {
 
         // Truncated payload must return None cleanly.
         assert!(parse_7c0b_visibility(&payload[..payload.len() - 1], Some(9)).is_none());
+    }
+
+    #[test]
+    fn vp_color_rgba_decodes_rgb_rgba_and_rejects_unset() {
+        assert_eq!(
+            decode_v5_vp_color_rgba(&[0x01, 0xff, 0xff, 0x00]),
+            Some([255, 255, 0, 255])
+        );
+        assert_eq!(
+            decode_v5_vp_color_rgba(&[0x03, 0x10, 0x80, 0xff, 0xc0]),
+            Some([0x10, 0x80, 0xff, 0xc0])
+        );
+        assert_eq!(
+            decode_v5_vp_color_rgba(&[0x3b, 0xaa, 0xbb, 0xcc, 0xff, 0x01, 0x02, 0x00]),
+            Some([0xaa, 0xbb, 0xcc, 0xff])
+        );
+        assert_eq!(decode_v5_vp_color_rgba(&[0x00, 0x10, 0x20, 0x30]), None);
+        assert_eq!(decode_v5_vp_color_rgba(&[0x03, 0x10, 0x20, 0x30]), None);
+        assert_eq!(decode_v5_vp_color_rgba(&[]), None);
+    }
+
+    #[test]
+    fn parse_7c0b_visual_props_extracts_vpmesh_color_and_vpglobal_visibility() {
+        // Entity 0: 2 props (0x83):
+        //   - VPGlobal (idx 1 -> 0x35): 8E E9 84 09 00 (NoShow)
+        //   - VPMesh   (idx 2 -> 0x36): 8E EC 84 03 FF 80 00 FF (orange RGBA)
+        let mut payload = vec![0x83];
+        payload.extend([0x35, 0x8e, 0xe9, 0x84, 0x09, 0x00]);
+        payload.extend([0x36, 0x8e, 0xec, 0x84, 0x03, 0xff, 0x80, 0x00, 0xff]);
+
+        let parsed =
+            parse_7c0b_visual_props(&payload, Some(1), Some(2), None).expect("parse visual props");
+        assert_eq!(parsed, vec![(Some(false), Some([255, 128, 0, 255]))]);
     }
 }

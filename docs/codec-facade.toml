@@ -13,12 +13,23 @@ names = [
     "CatiaBodyContainerKind",
     "CatiaBodyMetadata",
     "CatiaCodec",
+    "CatiaFeatureKind",
+    "CatiaFeatureTreeSummary",
+    "CatiaProductProperties",
+    "CatiaProductSource",
     "CatiaPrtContBody",
+    "CatiaSpecTreeNode",
     "V5DocumentKind",
     "V5OuterStreamView",
+    "apply_v5_color_override",
+    "attach_v5_7c0b_body_appearances",
     "classify_v5_document",
     "decode_v5_body_metadata",
+    "decode_v5_product_properties",
     "decode_v5_prtcont_bodies",
+    "decode_v5_spec_tree_summary",
+    "decode_v5_vp_color_rgba",
+    "populate_cad_ir_spec_tree",
 ]
 fuzz = "required"
 
