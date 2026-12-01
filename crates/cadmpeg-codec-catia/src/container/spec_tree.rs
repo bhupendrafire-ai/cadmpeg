@@ -4,15 +4,28 @@
 //! Chronological `CATPrtCont` specification-tree summary and neutral `CadIr`
 //! feature/container population.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use cadmpeg_core::text::NonBlankString;
+use cadmpeg_core::text::{CodecId, NonBlankString};
+use cadmpeg_ir::design::container::{Container, OrderedKind};
+use cadmpeg_ir::design::dimension::Dimension;
+use cadmpeg_ir::design::feature::{
+    Feature as DesignFeature, FeatureDefinition as DesignFeatureDefinition,
+    FeatureOperation as DesignFeatureOperation, OperationFamily,
+};
+use cadmpeg_ir::design::ids::ContainerId;
+use cadmpeg_ir::design::names::CodecName;
+use cadmpeg_ir::design::options::{NativeOption, NativeOptions};
+use cadmpeg_ir::design::refs::Member;
+use cadmpeg_ir::design::scope::DesignScope;
 use cadmpeg_ir::features::evaluation::FeatureEvaluation;
 use cadmpeg_ir::features::selections::DistinctMembers;
 use cadmpeg_ir::features::tree::{FeatureTreeNodeRole, TreeChildren};
 use cadmpeg_ir::features::{
     Feature, FeatureContent, FeatureDefinition, FeatureId, FeatureOperation, UnresolvedFamily,
 };
+use cadmpeg_ir::ids::ProductDefinitionId;
+use cadmpeg_ir::products::{ExternalDocument, ProductDefinition};
 use cadmpeg_ir::CadIr;
 
 use super::body_metadata::{declared_outer_stream_bytes, parse_prtcont_index, PrtContEntity};
@@ -231,8 +244,14 @@ pub fn populate_cad_ir_spec_tree(data: &[u8], ir: &mut CadIr) -> usize {
 }
 
 fn populate_ir_from_summary(summary: &CatiaFeatureTreeSummary, ir: &mut CadIr) -> usize {
-    let existing_ids: HashSet<String> = ir
+    let existing_model_ids: HashSet<String> = ir
         .model
+        .features
+        .iter()
+        .map(|feature| feature.id.as_str().to_owned())
+        .collect();
+    let existing_design_ids: HashSet<String> = ir
+        .design
         .features
         .iter()
         .map(|feature| feature.id.as_str().to_owned())
@@ -246,6 +265,7 @@ fn populate_ir_from_summary(summary: &CatiaFeatureTreeSummary, ir: &mut CadIr) -
         .map_or(0, |m| m.checked_add(1).unwrap_or(m));
 
     let mut inserted = 0usize;
+    let mut design_members: Vec<Member> = Vec::new();
     for node in &summary.nodes {
         // Keep parameters as lightweight counts unless explicitly modeled as features.
         if node.kind == CatiaFeatureKind::Parameter {
@@ -255,60 +275,317 @@ fn populate_ir_from_summary(summary: &CatiaFeatureTreeSummary, ir: &mut CadIr) -
             "catia:spec-tree:feature#{}:{}",
             node.entity_id, node.ordinal
         );
-        if existing_ids.contains(&raw_id) {
-            continue;
-        }
-        let Ok(feature_id) = FeatureId::mint(raw_id) else {
+        let Ok(feature_id) = FeatureId::mint(raw_id.clone()) else {
             continue;
         };
-        let operation = feature_operation_for_node(node.kind);
-        let mut source_properties = BTreeMap::new();
-        insert_non_blank(&mut source_properties, "catia_class", &node.class_name);
-        insert_non_blank(&mut source_properties, "catia_kind", node.kind.as_str());
-        insert_non_blank(
-            &mut source_properties,
-            "entity_id",
-            &node.entity_id.to_string(),
-        );
-        if let Some(sub) = node.subtype_name.as_deref().filter(|s| !s.is_empty()) {
-            insert_non_blank(&mut source_properties, "catia_subtype", sub);
-        }
-        if let Some(vis) = node.visible {
+
+        if !existing_model_ids.contains(&raw_id) {
+            let operation = feature_operation_for_node(node.kind);
+            let mut source_properties = BTreeMap::new();
+            insert_non_blank(&mut source_properties, "catia_class", &node.class_name);
+            insert_non_blank(&mut source_properties, "catia_kind", node.kind.as_str());
             insert_non_blank(
                 &mut source_properties,
-                "visible",
-                if vis { "true" } else { "false" },
+                "entity_id",
+                &node.entity_id.to_string(),
             );
-        }
-        if let Some([r, g, b, a]) = node.color_rgba {
-            insert_non_blank(
-                &mut source_properties,
-                "color_rgba",
-                &format!("{r},{g},{b},{a}"),
-            );
+            if let Some(sub) = node.subtype_name.as_deref().filter(|s| !s.is_empty()) {
+                insert_non_blank(&mut source_properties, "catia_subtype", sub);
+            }
+            if let Some(vis) = node.visible {
+                insert_non_blank(
+                    &mut source_properties,
+                    "visible",
+                    if vis { "true" } else { "false" },
+                );
+            }
+            if let Some([r, g, b, a]) = node.color_rgba {
+                insert_non_blank(
+                    &mut source_properties,
+                    "color_rgba",
+                    &format!("{r},{g},{b},{a}"),
+                );
+            }
+
+            if let Some(ordinal) =
+                base_ordinal.checked_add(u64::try_from(node.ordinal).unwrap_or(0))
+            {
+                ir.model.features.push(Feature {
+                    product_definition: None,
+                    id: feature_id.clone(),
+                    ordinal,
+                    name: node.name.clone(),
+                    suppressed: None,
+                    dependencies: DistinctMembers::default(),
+                    source_properties,
+                    source_tag: Some(node.class_name.clone()),
+                    source_text: None,
+                    source_content: FeatureContent::default(),
+                    evaluation: FeatureEvaluation::from_definition(FeatureDefinition::Operation(
+                        operation,
+                    )),
+                    native_ref: Some(format!("catia:prtcont:entity#{}", node.entity_id)),
+                });
+                inserted = inserted.checked_add(1).unwrap_or(inserted);
+            }
         }
 
-        let Some(ordinal) = base_ordinal.checked_add(u64::try_from(node.ordinal).unwrap_or(0))
-        else {
-            continue;
-        };
-        ir.model.features.push(Feature {
-            product_definition: None,
-            id: feature_id,
-            ordinal,
-            name: node.name.clone(),
-            suppressed: None,
-            dependencies: DistinctMembers::default(),
-            source_properties,
-            source_tag: Some(node.class_name.clone()),
-            source_text: None,
-            source_content: FeatureContent::default(),
-            evaluation: FeatureEvaluation::from_definition(FeatureDefinition::Operation(operation)),
-            native_ref: Some(format!("catia:prtcont:entity#{}", node.entity_id)),
-        });
-        inserted += 1;
+        if !existing_design_ids.contains(&raw_id) {
+            let design_feature = DesignFeature {
+                id: feature_id.clone(),
+                name: node.name.clone().or_else(|| Some(node.class_name.clone())),
+                suppressed: None,
+                definition: DesignFeatureDefinition {
+                    operation: design_operation_for_node(node),
+                    assembly: None,
+                    refine: None,
+                    fuzzy_tolerance: None,
+                },
+                placement: None,
+                component: None,
+                driven_by: None,
+                native_ref: None,
+            };
+            ir.design.features.push(design_feature);
+            design_members.push(Member::Feature(feature_id));
+        }
+    }
+
+    if !design_members.is_empty() {
+        attach_design_container(ir, design_members);
     }
     inserted
+}
+
+fn attach_design_container(ir: &mut CadIr, members: Vec<Member>) {
+    let Some(container_id) = mint_unique_spec_tree_container_id(ir) else {
+        return;
+    };
+    let root_id = ensure_root_product_definition(ir);
+    ir.design.containers.push(Container::Ordered {
+        id: container_id.clone(),
+        kind: OrderedKind::Timeline,
+        members,
+        folders: Vec::new(),
+        rollback: None,
+        placement: None,
+    });
+
+    if let Some(scope) = ir
+        .design
+        .scopes
+        .iter_mut()
+        .find(|scope| scope.definition == root_id)
+    {
+        scope.roots.push(container_id);
+    } else {
+        let unproduced = root_definition_unproduced_bodies(ir, &root_id);
+        ir.design.scopes.push(DesignScope {
+            definition: root_id,
+            roots: vec![container_id],
+            active_configuration: None,
+            active_arrangements: BTreeSet::default(),
+            occurrences: BTreeMap::default(),
+            current: Vec::new(),
+            unproduced,
+        });
+    }
+
+    ir.design.finalize();
+}
+
+fn ensure_root_product_definition(ir: &mut CadIr) -> ProductDefinitionId {
+    let placed: BTreeSet<&ProductDefinitionId> = ir
+        .model
+        .occurrences
+        .iter()
+        .map(|occurrence| &occurrence.prototype)
+        .collect();
+    if let Some(root) = ir
+        .model
+        .product_definitions
+        .iter()
+        .find(|definition| definition.is_root() && !placed.contains(&definition.id))
+    {
+        return root.id.clone();
+    }
+    let id = ProductDefinitionId::compose(
+        &cadmpeg_ir::identity_namespace!("catia", "model", "product-definition"),
+        cadmpeg_ir::identity_key!("root"),
+    );
+    let mut root = ProductDefinition::root(id.clone(), ExternalDocument::default());
+    root.bodies = ir
+        .geometry
+        .bodies
+        .iter()
+        .map(|body| body.id.clone())
+        .collect();
+    ir.model.product_definitions.push(root);
+    ir.model.product_definitions.sort_by(|a, b| a.id.cmp(&b.id));
+    id
+}
+
+fn root_definition_unproduced_bodies(
+    ir: &CadIr,
+    root_id: &ProductDefinitionId,
+) -> BTreeSet<cadmpeg_ir::ids::BodyId> {
+    let spanned = ir.spanned_definitions(root_id);
+    let geometry: BTreeSet<&cadmpeg_ir::ids::BodyId> =
+        ir.geometry.bodies.iter().map(|body| &body.id).collect();
+    ir.model
+        .product_definitions
+        .iter()
+        .filter(|definition| spanned.contains(definition.id.as_str()))
+        .flat_map(|definition| {
+            definition.bodies.iter().chain(
+                definition
+                    .instance_bodies
+                    .iter()
+                    .flat_map(|instance| &instance.bodies),
+            )
+        })
+        .filter(|body| geometry.contains(body))
+        .cloned()
+        .collect()
+}
+
+fn mint_unique_spec_tree_container_id(ir: &CadIr) -> Option<ContainerId> {
+    let existing: HashSet<&str> = ir
+        .design
+        .containers
+        .iter()
+        .map(|container| container.id().as_str())
+        .collect();
+    if !existing.contains("catia:spec-tree:container#root") {
+        if let Ok(id) = ContainerId::mint("catia:spec-tree:container#root") {
+            return Some(id);
+        }
+    }
+    for suffix in 2u32..10_000 {
+        let candidate = format!("catia:spec-tree:container#root-{suffix}");
+        if !existing.contains(candidate.as_str()) {
+            if let Ok(id) = ContainerId::mint(candidate) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn design_operation_for_node(node: &CatiaSpecTreeNode) -> DesignFeatureOperation {
+    match node.kind {
+        CatiaFeatureKind::Sketch => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Sketch,
+        },
+        CatiaFeatureKind::Pad | CatiaFeatureKind::Pocket => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Extrude,
+        },
+        CatiaFeatureKind::Shaft | CatiaFeatureKind::Groove => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Revolve,
+        },
+        CatiaFeatureKind::Hole => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Hole,
+        },
+        CatiaFeatureKind::EdgeFillet => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Fillet,
+        },
+        CatiaFeatureKind::Chamfer => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Chamfer,
+        },
+        CatiaFeatureKind::Draft => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Draft,
+        },
+        CatiaFeatureKind::ThickSurface => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Thicken,
+        },
+        CatiaFeatureKind::RectPattern
+        | CatiaFeatureKind::CircPattern
+        | CatiaFeatureKind::UserPattern
+        | CatiaFeatureKind::Mirror => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Pattern,
+        },
+        CatiaFeatureKind::BooleanOp => DesignFeatureOperation::Unresolved {
+            family: OperationFamily::Combine,
+        },
+        CatiaFeatureKind::DatumPlane | CatiaFeatureKind::AxisSystem => {
+            DesignFeatureOperation::Unresolved {
+                family: OperationFamily::Datum,
+            }
+        }
+        CatiaFeatureKind::SurfaceOp => {
+            let family = match node.class_name.as_str() {
+                "GSMSplit" | "GSMTrim" => OperationFamily::Split,
+                "GSMOffset" => OperationFamily::Offset,
+                "GSMJoin" | "GSMAssemble" => OperationFamily::Knit,
+                "GSMExtract" | "GSMMultiExtract" => OperationFamily::Extract,
+                "GSMExtrapol" => OperationFamily::Extend,
+                _ => OperationFamily::Patch,
+            };
+            DesignFeatureOperation::Unresolved { family }
+        }
+        CatiaFeatureKind::ContainerPartBody
+        | CatiaFeatureKind::ContainerHybridBody
+        | CatiaFeatureKind::ContainerGeometricalSet
+        | CatiaFeatureKind::Formula
+        | CatiaFeatureKind::IsolatedSolid
+        | CatiaFeatureKind::Parameter
+        | CatiaFeatureKind::Unknown => {
+            let codec = CodecId::new("catia");
+            let kind = codec
+                .as_ref()
+                .and_then(|c| CodecName::new(c, node.class_name.trim()))
+                .or_else(|| {
+                    codec
+                        .as_ref()
+                        .and_then(|c| CodecName::new(c, node.kind.as_str()))
+                })
+                .unwrap_or_else(|| cadmpeg_ir::codec_name!("catia:unknown"));
+            let mut source_settings = NativeOptions::new();
+            if let Some(c) = codec.as_ref() {
+                insert_native_text(&mut source_settings, c, "catia_class", &node.class_name);
+                insert_native_text(&mut source_settings, c, "catia_kind", node.kind.as_str());
+                insert_native_int(
+                    &mut source_settings,
+                    c,
+                    "entity_id",
+                    i64::from(node.entity_id),
+                );
+                if let Some(sub) = node.subtype_name.as_deref().filter(|s| !s.is_empty()) {
+                    insert_native_text(&mut source_settings, c, "catia_subtype", sub);
+                }
+                if let Some(vis) = node.visible {
+                    if let Some(key) = CodecName::new(c, "visible") {
+                        source_settings.insert(key, NativeOption::Bool(Dimension::Literal(vis)));
+                    }
+                }
+                if let Some([r, g, b, a]) = node.color_rgba {
+                    insert_native_text(
+                        &mut source_settings,
+                        c,
+                        "color_rgba",
+                        &format!("{r},{g},{b},{a}"),
+                    );
+                }
+            }
+            DesignFeatureOperation::Native {
+                kind,
+                native_options: NativeOptions::new(),
+                source_settings,
+            }
+        }
+    }
+}
+
+fn insert_native_text(map: &mut NativeOptions, codec: &CodecId, key: &str, value: &str) {
+    if let (Some(k), Some(v)) = (CodecName::new(codec, key), NonBlankString::new(value)) {
+        map.insert(k, NativeOption::Text(Dimension::Literal(v)));
+    }
+}
+
+fn insert_native_int(map: &mut NativeOptions, codec: &CodecId, key: &str, value: i64) {
+    if let Some(k) = CodecName::new(codec, key) {
+        map.insert(k, NativeOption::Integer(Dimension::Literal(value)));
+    }
 }
 
 fn insert_non_blank(map: &mut BTreeMap<NonBlankString, String>, key: &str, value: &str) {
@@ -533,7 +810,7 @@ fn classify_prtcont_class(class_name: &str) -> Option<CatiaFeatureKind> {
         | "GSMReflect" | "GSMInverse" | "GSMLaw" | "GSMCylinder" | "GSMSphere" => {
             Some(CatiaFeatureKind::SurfaceOp)
         }
-        "Sketch" | "Sketcher" => Some(CatiaFeatureKind::Sketch),
+        "Sketch" | "Sketcher" | "PRTSketch" => Some(CatiaFeatureKind::Sketch),
         "Plane" | "GSMPlane" | "GSMPlaneOffset" | "GSMPlaneEquation" | "GSMPlane3Points"
         | "GSMPlaneNormal" | "GSMPlaneTangent" | "GSMPlaneAngle" | "GSMPlaneMean"
         | "GSMPlaneBetween" | "GSMPlane2Lines" | "GSMPlane1Line1Pt" | "GSMPlane1Curve" => {
@@ -661,6 +938,24 @@ mod tests {
                     })
                 )
         }));
+        assert_eq!(ir.design.scopes.len(), 1);
+        assert_eq!(ir.design.containers.len(), 1);
+        assert_eq!(ir.design.features.len(), 11);
+        ir.finalize();
+        let report = cadmpeg_ir::validate_neutral(&ir, Vec::new()).expect("validate neutral");
+        let design_errors: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == cadmpeg_ir::report::check::Check::Design)
+            .collect();
+        assert!(
+            design_errors.is_empty(),
+            "unexpected design findings: {design_errors:?}"
+        );
+        let json = ir.to_canonical_json().expect("canonical json");
+        assert!(json.contains("catia:spec-tree:container#root"));
+        assert!(json.contains("catia:PrtCustomUnknown"));
+        assert!(json.contains("\"family\":\"extrude\""));
     }
 
     #[test]
